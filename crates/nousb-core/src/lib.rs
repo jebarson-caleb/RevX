@@ -2604,10 +2604,32 @@ fn remove_stale_lock(path: &Path) {
 
 struct DownloadLock {
     path: PathBuf,
+    _guard: fs::File,
 }
 
 impl DownloadLock {
     fn acquire(path: PathBuf) -> Result<Self, NoUsbError> {
+        let already_running = || {
+            NoUsbError::Io(format!(
+                "cannot acquire download lock {} (is another download of this image running?)",
+                path.display()
+            ))
+        };
+        // Keep this file in place so every contender locks the same file. The OS releases
+        // the lock on close or process exit. Hold it through cleanup, publication, and Drop.
+        let guard = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path.with_extension("guard"))?;
+        if let Err(error) = fs2::FileExt::try_lock_exclusive(&guard) {
+            if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() {
+                return Err(already_running());
+            }
+            return Err(error.into());
+        }
+
         // Clean up a stale or corrupted lock before trying to acquire.
         remove_stale_lock(&path);
 
@@ -2628,14 +2650,14 @@ impl DownloadLock {
         let _ = fs::remove_file(&temp_path);
 
         if linked.is_ok() {
-            return Ok(Self { path });
+            return Ok(Self {
+                path,
+                _guard: guard,
+            });
         }
 
         if path.exists() {
-            return Err(NoUsbError::Io(format!(
-                "cannot acquire download lock {} (is another download of this image running?)",
-                path.display()
-            )));
+            return Err(already_running());
         }
 
         // Fallback for filesystems that do not support hard links:
@@ -2651,7 +2673,10 @@ impl DownloadLock {
             })?;
         writeln!(file, "pid={pid}")?;
         file.sync_all()?;
-        Ok(Self { path })
+        Ok(Self {
+            path,
+            _guard: guard,
+        })
     }
 }
 
@@ -4497,5 +4522,34 @@ post_boot_instructions = "None"
         drop(lock);
 
         let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn download_lock_serializes_stale_recovery() {
+        let base_dir = std::env::temp_dir().join(format!(
+            "nousb-recover-lock-{}-{}",
+            std::process::id(),
+            unique_plan_stamp()
+        ));
+        fs::create_dir_all(&base_dir).unwrap();
+        let path = base_dir.join("download.lock");
+        fs::write(&path, "").unwrap();
+        let owner = DownloadLock::acquire(path.clone()).unwrap();
+
+        // A contender must respect the held guard even if the PID record looks stale.
+        fs::write(&path, "").unwrap();
+        let contender_path = path.clone();
+        let contention = std::thread::spawn(move || DownloadLock::acquire(contender_path).err())
+            .join()
+            .unwrap();
+        assert!(
+            matches!(contention, Some(NoUsbError::Io(message)) if message.contains("another download"))
+        );
+        assert!(fs::read_to_string(&path).unwrap().is_empty());
+
+        drop(owner);
+        assert!(!path.exists());
+        drop(DownloadLock::acquire(path).unwrap());
+        fs::remove_dir_all(base_dir).unwrap();
     }
 }
