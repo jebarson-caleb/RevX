@@ -36,3 +36,14 @@ Every operation plan carries a `BootPlan` with these safe defaults:
 | Medium | Not allowed | Required when configured | Refused |
 | High | Not allowed | Required | Refused |
 | Critical | Not allowed | Required | Refused |
+
+## Recovery requirements for new real executors
+
+Before merging a new real executor family, such as OS replacement or changes to persistent boot defaults, meet all four requirements:
+
+1. Keep real execution behind the applicable `real-windows-boot` or `real-linux-boot` feature. Default builds must remain non-destructive.
+2. Produce a plan preview before execution and require the exact typed confirmation phrase. `--yes` cannot bypass that confirmation.
+3. Test the executor with fake platform adapters. Run a recovery matrix in a disposable VM that covers a complete run and a separate power-loss case after each transaction step. Verify the resulting boot state and cleanup against the plan's recovery procedure.
+4. Make every step idempotent. `resume` restarts a step that was running when the operation was interrupted, so repeating a partially applied step must be safe. See [RECOVERY.md](RECOVERY.md).
+
+Link the disposable-VM recovery matrix results in the pull request that introduces the executor. See [VM_ONE_SHOT.md](VM_ONE_SHOT.md) for an example of recorded power-loss cases and outcomes.

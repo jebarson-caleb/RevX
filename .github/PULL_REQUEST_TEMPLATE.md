@@ -13,3 +13,5 @@
 - [ ] `cargo fmt --all --check`
 - [ ] `cargo clippy --workspace --all-targets -- -D warnings`
 - [ ] `cargo test --workspace`
+
+<!-- For a new real executor family, link the disposable-VM recovery matrix results here, including power loss after each transaction step. See docs/SAFETY_MODEL.md. -->
