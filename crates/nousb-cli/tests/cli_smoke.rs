@@ -1,5 +1,5 @@
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn nousb() -> Command {
@@ -26,15 +26,192 @@ fn json_plan_contains_machine_readable_fields() {
 }
 
 #[test]
-fn yes_does_not_bypass_critical_confirmation() {
-    let output = nousb()
-        .args(["--yes", "execute", "replace-os", "ubuntu-24.04-desktop"])
-        .output()
-        .expect("run nousb");
+fn yes_does_not_bypass_high_or_critical_confirmation() {
+    for (plan, risk) in [("dual-boot", "high"), ("replace-os", "critical")] {
+        let output = nousb()
+            .args(["--json", "--yes", "execute", plan, "ubuntu-24.04-desktop"])
+            .output()
+            .expect("run nousb execute");
+        assert_failure(
+            &output,
+            4,
+            &format!("--yes cannot approve {risk} risk plan"),
+        );
+    }
+}
 
-    assert!(!output.status.success());
-    let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
-    assert!(stderr.contains("--yes cannot approve critical risk plan"));
+#[test]
+fn cli_failures_have_distinct_exit_codes_and_stderr_diagnostics() {
+    let dir = boot_scratch("exit-codes");
+    std::fs::write(dir.join("empty.iso"), []).expect("write test input");
+    let digest = "0".repeat(64);
+    let cases: &[(&[&str], i32, &str)] = &[
+        (&["unknown"], 2, "unknown command"),
+        (&["--unknown"], 2, "unknown option"),
+        (
+            &["--interrupt-after", "invalid", "doctor"],
+            2,
+            "invalid --interrupt-after count",
+        ),
+        (
+            &["plan", "boot-once", "unknown"],
+            2,
+            "unknown installer profile",
+        ),
+        (&["tui"], 2, "does not support --json"),
+        (
+            &["execute", "boot-once", "ubuntu-24.04-desktop"],
+            3,
+            "disabled in the default",
+        ),
+        (&["boot", "cleanup"], 4, "requires typed confirmation"),
+        (
+            &["--yes", "vm", "qemu", "smoke"],
+            4,
+            "requires typed confirmation",
+        ),
+        (
+            &["image", "verify", "empty.iso", &digest],
+            5,
+            "checksum mismatch",
+        ),
+        (
+            &[
+                "image",
+                "verify-profile",
+                "ubuntu-24.04-desktop",
+                "empty.iso",
+            ],
+            5,
+            "expected",
+        ),
+        (
+            &["image", "verify-signature", "windows-11"],
+            5,
+            "no pinned vendor signing key",
+        ),
+        (&["image", "verify", "missing.iso", &digest], 6, "I/O error"),
+    ];
+    for (args, code, diagnostic) in cases {
+        let output = nousb()
+            .current_dir(&dir)
+            .arg("--json")
+            .args(*args)
+            .output()
+            .expect("run CLI error case");
+        assert_failure(&output, *code, diagnostic);
+    }
+    std::fs::remove_dir_all(dir).expect("remove test directory");
+}
+
+fn assert_failure(output: &Output, code: i32, diagnostic: &str) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(code), "{stderr}");
+    assert!(
+        output.stdout.is_empty(),
+        "unexpected stdout: {:?}",
+        output.stdout
+    );
+    assert!(stderr.contains(diagnostic), "{stderr}");
+}
+
+fn parse_json_result(output: &Output, args: &[&str]) -> serde_json::Value {
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "{args:?}: {error}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        )
+    })
+}
+
+#[test]
+fn offline_commands_emit_one_json_document() {
+    let dir = boot_scratch("json-output");
+    let empty_file = "empty file.iso";
+    std::fs::write(dir.join(empty_file), []).expect("write empty input");
+    let empty_digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    let profile = "ubuntu-24.04-desktop";
+    let run = |args: &[&str]| {
+        let output = nousb()
+            .current_dir(&dir)
+            .arg("--json")
+            .args(args)
+            .output()
+            .expect("run JSON command");
+        parse_json_result(&output, args)
+    };
+
+    assert!(run(&["logs", "export"])["path"].is_null());
+    let cases: &[&[&str]] = &[
+        &["--help"],
+        &["doctor"],
+        &["system", "inspect"],
+        &["system", "inspect-fake", "windows-bitlocker"],
+        &["catalog", "list"],
+        &["catalog", "validate"],
+        &["workflow", "assess", profile],
+        &["workflow", "assess-fake", "windows-bitlocker", profile],
+        &["plan", "boot-once", profile],
+        &["plan-fake", "linux-luks-low-space", "boot-once", profile],
+        &["simulate", "boot-once", profile],
+        &["simulate-fake", "windows-bitlocker", "boot-once", profile],
+        &["image", "manifest", profile],
+        &["image", "status", profile],
+        &["boot", "plan", profile],
+        &["boot", "arm", profile, "unused preview phrase", "--dry-run"],
+        &["boot", "status"],
+        &["diagnostics", "export"],
+        &["dashboard", "export"],
+        &["reports", "list"],
+        &["journal", "migrate"],
+        &["vm", "doctor"],
+        &["vm", "qemu", "manifest"],
+        &["vm", "rehearse", "windows-bcd-bootsequence", profile],
+    ];
+    for args in cases {
+        run(args);
+    }
+
+    let logs = run(&["logs", "export"]);
+    let log_path = logs["path"].as_str().expect("log path");
+    assert!(std::path::Path::new(log_path).is_file());
+    let recovery = run(&["recovery-pack", "create"]);
+    let recovery_path = recovery["path"].as_str().expect("recovery pack path");
+    assert!(std::path::Path::new(recovery_path).is_dir());
+
+    let verification = run(&["image", "verify", empty_file, empty_digest]);
+    assert_eq!(verification["verified"], true);
+    assert_eq!(verification["path"], empty_file);
+    std::fs::remove_dir_all(dir).expect("remove test directory");
+}
+
+#[test]
+fn malformed_saved_json_returns_an_io_error() {
+    let dir = boot_scratch("invalid-json");
+    for path in [".nousb/reports/bad.json", ".nousb/vm/qemu/bad/report.json"] {
+        let path = dir.join(path);
+        std::fs::create_dir_all(path.parent().expect("parent directory"))
+            .expect("create report directory");
+        std::fs::write(path, "{invalid_json}").expect("write malformed report");
+    }
+    for args in [
+        ["--json", "reports", "show", "bad"].as_slice(),
+        ["--json", "dashboard", "export"].as_slice(),
+    ] {
+        let output = nousb()
+            .current_dir(&dir)
+            .args(args)
+            .output()
+            .expect("read malformed report");
+        assert_failure(&output, 6, "not a valid JSON object");
+    }
+    std::fs::remove_dir_all(dir).expect("remove test directory");
 }
 
 #[test]
@@ -189,6 +366,7 @@ fn qemu_smoke_plan_never_attaches_host_storage_or_network() {
         .expect("run nousb vm qemu plan-smoke");
 
     if output.status.success() {
+        parse_json_result(&output, &["vm", "qemu", "plan-smoke"]);
         let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
         assert!(stdout.contains("\"accelerator\":\"tcg\""));
         assert!(stdout.contains("\"network_enabled\":false"));
@@ -211,6 +389,7 @@ fn ubuntu_netboot_plan_labels_partial_ram_evidence_and_direct_boot() {
         .expect("run nousb vm qemu plan-ubuntu-netboot");
 
     if output.status.success() {
+        parse_json_result(&output, &["vm", "qemu", "plan-ubuntu-netboot"]);
         let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
         assert!(stdout.contains("\"direct_kernel_boot\":true"));
         assert!(stdout.contains("\"uefi_firmware_initialized\":false"));
@@ -236,6 +415,7 @@ fn ubuntu_full_ram_plan_is_explicit_about_network_http_and_uefi_limits() {
         .expect("run nousb vm qemu plan-ubuntu-full-ram");
 
     if output.status.success() {
+        parse_json_result(&output, &["vm", "qemu", "plan-ubuntu-full-ram"]);
         let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
         assert!(stdout.contains("\"artifact_size_bytes\":3405469696"));
         assert!(stdout.contains("\"direct_kernel_boot\":true"));
@@ -265,6 +445,7 @@ fn ubuntu_uefi_full_ram_plan_requires_verified_official_boot_assets() {
         .expect("run nousb vm qemu plan-ubuntu-uefi-full-ram");
 
     if output.status.success() {
+        parse_json_result(&output, &["vm", "qemu", "plan-ubuntu-uefi-full-ram"]);
         let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
         assert!(stdout.contains("\"direct_kernel_boot\":false"));
         assert!(stdout.contains("\"uefi_firmware_initialized\":false"));
@@ -296,6 +477,7 @@ fn current_os_baseline_plan_is_disposable_and_does_not_overclaim_fallback() {
         .expect("run nousb vm qemu plan-current-os-baseline");
 
     if output.status.success() {
+        parse_json_result(&output, &["vm", "qemu", "plan-current-os-baseline"]);
         let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
         assert!(stdout.contains("\"root_disk_size_bytes\":536870912"));
         assert!(stdout.contains("\"uses_disposable_guest_disk\":true"));
@@ -326,6 +508,7 @@ fn runtime_bootstrap_plan_is_project_local_and_confirmation_gated() {
         .output()
         .expect("run nousb vm qemu plan-runtime");
     if output.status.success() {
+        parse_json_result(&output, &["vm", "qemu", "plan-runtime"]);
         let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
         assert!(stdout.contains("qemu-system-x86_64~10.1.5"));
         assert!(stdout.contains("efibootmgr"));
@@ -354,6 +537,7 @@ fn one_shot_plan_uses_bootnext_without_persistent_order_changes() {
         .expect("run nousb vm qemu plan-current-os-one-shot");
 
     if output.status.success() {
+        parse_json_result(&output, &["vm", "qemu", "plan-current-os-one-shot"]);
         let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
         assert!(stdout.contains("\"persistent_boot_order_changes\":false"));
         assert!(stdout.contains("\"temporary_entry_label\":\"NoUSB-OneShot\""));
@@ -572,22 +756,26 @@ fn saved_reports_drive_recover_resume_and_rollback() {
         "boot-once",
         "ubuntu-24.04-desktop",
     ]);
-    assert!(simulate.status.success());
-    let plan_id = extract_json_string(&String::from_utf8_lossy(&simulate.stdout), "plan_id")
-        .expect("plan id");
+    let simulation = parse_json_result(&simulate, &["simulate"]);
+    let plan_id = simulation["plan_id"].as_str().expect("plan id");
 
-    let recover = run(&["--json", "reports", "recover", &plan_id]);
-    assert!(recover.status.success());
-    let recover_stdout = String::from_utf8_lossy(&recover.stdout);
-    assert!(recover_stdout.contains("\"recommended\":\"resume\""));
+    let show = run(&["--json", "reports", "show", plan_id]);
+    assert_eq!(parse_json_result(&show, &["reports", "show"]), simulation);
+    let recover = run(&["--json", "reports", "recover", plan_id]);
+    assert_eq!(
+        parse_json_result(&recover, &["reports", "recover"])["recommended"],
+        "resume"
+    );
 
-    let resume = run(&["--json", "resume", &plan_id]);
-    assert!(resume.status.success());
-    assert!(String::from_utf8_lossy(&resume.stdout).contains("\"status\":\"completed\""));
+    let resume = run(&["--json", "resume", plan_id]);
+    assert_eq!(
+        parse_json_result(&resume, &["resume"])["status"],
+        "completed"
+    );
 
     // A completed operation is neither resumed again nor rolled back automatically.
-    assert!(!run(&["resume", &plan_id]).status.success());
-    assert!(!run(&["rollback", &plan_id]).status.success());
+    assert!(!run(&["resume", plan_id]).status.success());
+    assert!(!run(&["rollback", plan_id]).status.success());
 
     let failed = run(&[
         "--json",
@@ -605,8 +793,10 @@ fn saved_reports_drive_recover_resume_and_rollback() {
     assert!(String::from_utf8_lossy(&recover.stdout).contains("\"recommended\":\"rollback\""));
     assert!(!run(&["resume", &failed_id]).status.success());
     let rollback = run(&["--json", "rollback", &failed_id]);
-    assert!(rollback.status.success());
-    assert!(String::from_utf8_lossy(&rollback.stdout).contains("\"status\":\"rolled_back\""));
+    assert_eq!(
+        parse_json_result(&rollback, &["rollback"])["status"],
+        "rolled_back"
+    );
 
     assert!(!run(&["rollback", "no-such-operation"]).status.success());
 
@@ -848,7 +1038,7 @@ fn windows_target_is_plan_only_and_arming_it_is_refused() {
         .args(["boot", "arm", "windows-11", "BOOT ONCE INTO windows-11"])
         .output()
         .expect("run nousb boot arm windows-11");
-    assert!(!arm.status.success());
+    assert_failure(&arm, 3, "unsafe execution blocked");
     assert!(!dir.join(".nousb").join("host-boot").exists());
     let _ = std::fs::remove_dir_all(dir);
 }

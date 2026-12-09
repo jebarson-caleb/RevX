@@ -182,7 +182,22 @@ Global options:
 --rollback   Roll back the simulated report
 ```
 
-In the default build, `nousb execute <plan-kind> <profile>` creates the requested plan and then refuses execution through the safe executor gate. Critical plans reject `--yes` before any execution path is considered.
+### CLI exit codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | The command produced its result successfully. |
+| `2` | Usage error, such as an unknown command or profile, or invalid arguments. |
+| `3` | Execution blocked by preflight or disabled by the build's safety gates. |
+| `4` | Required confirmation was missing, refused, or incorrect. |
+| `5` | Checksum, artifact, or signature verification failed. |
+| `6` | Platform, network, storage, or other I/O failure. |
+
+With `--json`, non-interactive commands write one JSON result to stdout on success. Errors go to stderr. The interactive `tui` requires terminal output and rejects `--json`.
+
+A preview such as `boot plan` returns `0` when it successfully reports blockers. Check its readiness fields before attempting execution. A simulation that deliberately interrupts or fails a step also returns `0` when it successfully produces an execution report.
+
+In the default build, `nousb execute <plan-kind> <profile>` produces a plan and refuses execution with code `3`. High and critical plans reject `--yes` with code `4` before reaching the executor gate.
 
 Simulation reports are saved under `.nousb/reports/` and can be listed or shown later with `nousb reports list` and `nousb reports show <plan-id>`.
 

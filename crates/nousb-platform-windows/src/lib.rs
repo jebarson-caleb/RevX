@@ -1568,7 +1568,7 @@ pub fn run_windows_qemu_current_os_rehearsal(
 ) -> Result<WindowsQemuCurrentOsReport, NoUsbError> {
     let plan = windows_qemu_current_os_plan(base_dir)?;
     if confirmation.trim() != plan.typed_confirmation {
-        return Err(NoUsbError::UnsafeExecution(format!(
+        return Err(NoUsbError::ConfirmationRefused(format!(
             "type exactly: {}",
             plan.typed_confirmation
         )));
@@ -1685,7 +1685,7 @@ pub fn run_windows_qemu_uefi_smoke(
 ) -> Result<WindowsQemuSmokeReport, NoUsbError> {
     let plan = windows_qemu_smoke_plan(base_dir)?;
     if confirmation.trim() != plan.typed_confirmation {
-        return Err(NoUsbError::UnsafeExecution(format!(
+        return Err(NoUsbError::ConfirmationRefused(format!(
             "type exactly: {}",
             plan.typed_confirmation
         )));
@@ -1825,7 +1825,7 @@ pub fn run_windows_qemu_netboot_rehearsal(
 ) -> Result<WindowsQemuNetbootReport, NoUsbError> {
     let plan = windows_qemu_netboot_plan(base_dir)?;
     if confirmation.trim() != plan.typed_confirmation {
-        return Err(NoUsbError::UnsafeExecution(format!(
+        return Err(NoUsbError::ConfirmationRefused(format!(
             "type exactly: {}",
             plan.typed_confirmation
         )));
@@ -1989,7 +1989,7 @@ pub fn run_windows_qemu_full_ram_rehearsal(
 ) -> Result<WindowsQemuFullRamReport, NoUsbError> {
     let plan = windows_qemu_full_ram_plan(base_dir)?;
     if confirmation.trim() != plan.typed_confirmation {
-        return Err(NoUsbError::UnsafeExecution(format!(
+        return Err(NoUsbError::ConfirmationRefused(format!(
             "type exactly: {}",
             plan.typed_confirmation
         )));
@@ -2257,7 +2257,7 @@ pub fn run_windows_qemu_uefi_full_ram_rehearsal(
 ) -> Result<WindowsQemuUefiFullRamReport, NoUsbError> {
     let plan = windows_qemu_uefi_full_ram_plan(base_dir)?;
     if confirmation.trim() != plan.typed_confirmation {
-        return Err(NoUsbError::UnsafeExecution(format!(
+        return Err(NoUsbError::ConfirmationRefused(format!(
             "type exactly: {}",
             plan.typed_confirmation
         )));

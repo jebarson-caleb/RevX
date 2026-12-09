@@ -15,6 +15,7 @@ use nousb_core::{
     PlatformAdapter, RecoveryAction, SavedExecutionReportSummary, SimulatedExecutor,
     SimulationConfig, SystemInventory, CLEANUP_CONFIRMATION_PHRASE,
 };
+use serde_json::json;
 use std::env;
 use std::fs;
 use std::io;
@@ -25,25 +26,85 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("error: {error}");
-            ExitCode::from(1)
+            eprintln!("error: {}", error.message);
+            ExitCode::from(error.kind as u8)
         }
     }
 }
 
-fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let raw_args: Vec<String> = env::args().skip(1).collect();
+#[repr(u8)]
+enum FailureKind {
+    Usage = 2,
+    PlanBlocked = 3,
+    ConfirmationRefused = 4,
+    VerificationFailed = 5,
+    PlatformIo = 6,
+}
+
+struct CliError {
+    kind: FailureKind,
+    message: String,
+}
+
+impl CliError {
+    fn new(kind: FailureKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+
+    fn usage(message: impl Into<String>) -> Self {
+        Self::new(FailureKind::Usage, message)
+    }
+}
+
+impl From<NoUsbError> for CliError {
+    fn from(error: NoUsbError) -> Self {
+        let kind = match error {
+            NoUsbError::InvalidInput(_) | NoUsbError::UnknownProfile(_) => FailureKind::Usage,
+            NoUsbError::UnsafeExecution(_) => FailureKind::PlanBlocked,
+            NoUsbError::ConfirmationRefused(_) => FailureKind::ConfirmationRefused,
+            NoUsbError::Verification(_) => FailureKind::VerificationFailed,
+            NoUsbError::Io(_)
+            | NoUsbError::Network(_)
+            | NoUsbError::ArtifactUnavailable(_)
+            | NoUsbError::ProfileParse(_) => FailureKind::PlatformIo,
+        };
+        Self::new(kind, error.to_string())
+    }
+}
+
+impl From<io::Error> for CliError {
+    fn from(error: io::Error) -> Self {
+        NoUsbError::from(error).into()
+    }
+}
+
+fn run() -> Result<(), CliError> {
+    let raw_args = env::args_os()
+        .skip(1)
+        .map(|arg| {
+            arg.into_string()
+                .map_err(|_| CliError::usage("arguments must be valid Unicode"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let options = CliOptions::parse(raw_args)?;
     let args = options.args.as_slice();
     let cwd = env::current_dir()?;
     match args {
         [] => {
-            print_help();
+            print_help(options.json);
         }
         [cmd] if cmd == "help" || cmd == "--help" || cmd == "-h" => {
-            print_help();
+            print_help(options.json);
         }
         [cmd] if cmd == "tui" => {
+            if options.json {
+                return Err(CliError::usage(
+                    "the interactive tui does not support --json",
+                ));
+            }
             let (inventory, adapter_name) = inspect_host()?;
             let stdin = io::stdin();
             let stdout = io::stdout();
@@ -57,6 +118,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         [cmd, sub] if cmd == "system" && sub == "inspect" => {
             let (inventory, adapter_name) = inspect_host()?;
+            write_journal_entry(&cwd, "system inspect")?;
             if options.json {
                 println!("{}", inventory.to_json(adapter_name));
             } else {
@@ -78,7 +140,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     println!("warning: {warning}");
                 }
             }
-            write_journal_entry(&cwd, "system inspect")?;
         }
         [cmd, sub, scenario] if cmd == "system" && sub == "inspect-fake" => {
             let adapter = fake_adapter(scenario)?;
@@ -123,14 +184,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         [cmd, sub] if cmd == "catalog" && sub == "validate" => {
             let profiles = embedded_profiles()?;
             if options.json {
+                let profile_ids: Vec<_> = profiles.iter().map(|profile| &profile.id).collect();
                 println!(
-                    "{{\"valid\":true,\"profile_count\":{},\"profile_ids\":[{}]}}",
-                    profiles.len(),
-                    profiles
-                        .iter()
-                        .map(|profile| format!("\"{}\"", profile.id))
-                        .collect::<Vec<_>>()
-                        .join(",")
+                    "{}",
+                    json!({"valid": true, "profile_count": profiles.len(), "profile_ids": profile_ids})
                 );
             } else {
                 println!("catalog valid: {} profiles", profiles.len());
@@ -142,12 +199,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         [cmd, sub, profile] if cmd == "workflow" && sub == "assess" => {
             let (inventory, _) = inspect_host()?;
             let assessment = assess_delivery(&inventory, profile)?;
+            write_journal_entry(&cwd, &format!("assessed delivery profile={profile}"))?;
             if options.json {
                 println!("{}", assessment.to_json());
             } else {
                 println!("{}", assessment.preview());
             }
-            write_journal_entry(&cwd, &format!("assessed delivery profile={profile}"))?;
         }
         [cmd, sub, scenario, profile] if cmd == "workflow" && sub == "assess-fake" => {
             let adapter = fake_adapter(scenario)?;
@@ -163,6 +220,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         [cmd, sub, profile] if cmd == "plan" => {
             let kind = parse_plan_kind(sub)?;
             let plan = plan_operation(kind, Some(profile))?;
+            write_journal_entry(
+                &cwd,
+                &format!("planned {} dry_run={}", plan.id, options.dry_run),
+            )?;
             if options.json {
                 println!("{}", plan.to_json());
             } else {
@@ -171,16 +232,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 println!("{}", plan.preview());
             }
-            write_journal_entry(
-                &cwd,
-                &format!("planned {} dry_run={}", plan.id, options.dry_run),
-            )?;
         }
         [cmd, scenario, plan_kind, profile] if cmd == "plan-fake" => {
             let adapter = fake_adapter(scenario)?;
             let inventory = adapter.inspect()?;
             let kind = parse_plan_kind(plan_kind)?;
             let plan = plan_operation_for_inventory(kind, Some(profile), &inventory)?;
+            write_journal_entry(
+                &cwd,
+                &format!("planned fake scenario={} plan={}", adapter.name(), plan.id),
+            )?;
             if options.json {
                 println!("{}", plan.to_json());
             } else {
@@ -190,17 +251,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 println!("Scenario: {}", adapter.name());
                 println!("{}", plan.preview());
             }
-            write_journal_entry(
-                &cwd,
-                &format!("planned fake scenario={} plan={}", adapter.name(), plan.id),
-            )?;
         }
         [cmd, plan_kind, profile] if cmd == "simulate" => {
             let kind = parse_plan_kind(plan_kind)?;
             let plan = plan_operation(kind, Some(profile))?;
             let report = run_simulation(&plan, &options)?;
-            print_execution_report(&report, options.json);
             let path = save_execution_report(&cwd, &report)?;
+            print_execution_report(&report, options.json);
             if !options.json {
                 println!("Saved report: {}", path.display());
             }
@@ -211,10 +268,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let kind = parse_plan_kind(plan_kind)?;
             let plan = plan_operation_for_inventory(kind, Some(profile), &inventory)?;
             let report = run_simulation(&plan, &options)?;
-            if !options.json {
-                println!("Scenario: {}", adapter.name());
-            }
-            print_execution_report(&report, options.json);
             let path = save_execution_report(&cwd, &report)?;
             write_journal_entry(
                 &cwd,
@@ -225,6 +278,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 ),
             )?;
             if !options.json {
+                println!("Scenario: {}", adapter.name());
+            }
+            print_execution_report(&report, options.json);
+            if !options.json {
                 println!("Saved report: {}", path.display());
             }
         }
@@ -233,7 +290,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let path = create_recovery_pack(&cwd, &inventory)?;
             write_journal_entry(&cwd, &format!("created recovery pack {}", path.display()))?;
             if options.json {
-                println!("{{\"path\":\"{}\"}}", path.display());
+                print_json_path(Some(&path));
             } else {
                 println!("{}", path.display());
             }
@@ -344,11 +401,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         [cmd, sub, path, expected] if cmd == "image" && sub == "verify" => {
             let ok = verify_sha256_with_system_tool(Path::new(path), expected)?;
-            if ok {
-                println!("verified: {path}");
+            if !ok {
+                return Err(CliError::new(
+                    FailureKind::VerificationFailed,
+                    format!("checksum mismatch: {path}"),
+                ));
+            }
+            if options.json {
+                println!("{}", json!({"verified": true, "path": path}));
             } else {
-                println!("verification failed: {path}");
-                return Err("checksum mismatch".into());
+                println!("verified: {path}");
             }
         }
         [cmd, sub, profile, path] if cmd == "staging" && sub == "inspect" => {
@@ -396,10 +458,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         [cmd, sub] if cmd == "logs" && sub == "export" => {
             let sqlite_path = nousb_core::journal_database_path(&cwd);
             let log_path = cwd.join(".nousb").join("journal").join("operations.log");
-            if sqlite_path.exists() {
-                println!("{}", sqlite_path.display());
-            } else if log_path.exists() {
-                println!("{}", log_path.display());
+            let path = if sqlite_path.try_exists()? {
+                Some(sqlite_path.as_path())
+            } else if log_path.try_exists()? {
+                Some(log_path.as_path())
+            } else {
+                None
+            };
+            if options.json {
+                print_json_path(path);
+            } else if let Some(path) = path {
+                println!("{}", path.display());
             } else {
                 println!("no logs yet");
             }
@@ -424,6 +493,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         [cmd, sub, plan_id] if cmd == "reports" && sub == "show" => {
             let report = load_execution_report_json(&cwd, plan_id)?;
+            validate_json_object(&report, &format!("saved report {plan_id}"))?;
             println!("{report}");
         }
         [cmd, sub, plan_id] if cmd == "reports" && sub == "recover" => {
@@ -533,8 +603,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         [cmd, scope, sub, confirmation] if cmd == "vm" && scope == "qemu" && sub == "smoke" => {
             let plan = nousb_platform_windows::windows_qemu_smoke_plan(&cwd)?;
             if !options.json {
-                println!("{}", plan.preview());
-                println!("Starting only after exact typed confirmation was supplied.");
+                eprintln!("{}", plan.preview());
             }
             let report = nousb_platform_windows::run_windows_qemu_uefi_smoke(&cwd, confirmation)?;
             write_journal_entry(
@@ -568,8 +637,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         {
             let plan = nousb_platform_windows::windows_qemu_netboot_plan(&cwd)?;
             if !options.json {
-                println!("{}", plan.preview());
-                println!("Starting only after exact typed confirmation was supplied.");
+                eprintln!("{}", plan.preview());
             }
             let report =
                 nousb_platform_windows::run_windows_qemu_netboot_rehearsal(&cwd, confirmation)?;
@@ -613,8 +681,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         {
             let plan = nousb_platform_windows::windows_qemu_full_ram_plan(&cwd)?;
             if !options.json {
-                println!("{}", plan.preview());
-                println!("Starting only after exact typed confirmation was supplied.");
+                eprintln!("{}", plan.preview());
             }
             let report =
                 nousb_platform_windows::run_windows_qemu_full_ram_rehearsal(&cwd, confirmation)?;
@@ -673,8 +740,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         {
             let plan = nousb_platform_windows::windows_qemu_uefi_full_ram_plan(&cwd)?;
             if !options.json {
-                println!("{}", plan.preview());
-                println!("Starting only after exact typed confirmation was supplied.");
+                eprintln!("{}", plan.preview());
             }
             let report = nousb_platform_windows::run_windows_qemu_uefi_full_ram_rehearsal(
                 &cwd,
@@ -746,8 +812,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         {
             let plan = nousb_platform_windows::windows_qemu_current_os_plan(&cwd)?;
             if !options.json {
-                println!("{}", plan.preview());
-                println!("Starting only after exact typed confirmation was supplied.");
+                eprintln!("{}", plan.preview());
             }
             let report =
                 nousb_platform_windows::run_windows_qemu_current_os_rehearsal(&cwd, confirmation)?;
@@ -802,8 +867,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         {
             let plan = nousb_platform_windows::windows_qemu_secure_boot_plan(&cwd)?;
             if !options.json {
-                println!("{}", plan.preview());
-                println!("Starting only after exact typed confirmation was supplied.");
+                eprintln!("{}", plan.preview());
             }
             let report =
                 nousb_platform_windows::run_windows_qemu_secure_boot_rehearsal(&cwd, confirmation)?;
@@ -844,8 +908,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         {
             let plan = nousb_platform_windows::windows_qemu_runtime_bootstrap_plan(&cwd)?;
             if !options.json {
-                println!("{}", plan.preview());
-                println!("Starting only after exact typed confirmation was supplied.");
+                eprintln!("{}", plan.preview());
             }
             let report =
                 nousb_platform_windows::run_windows_qemu_runtime_bootstrap(&cwd, confirmation)?;
@@ -900,8 +963,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let plan =
                 nousb_platform_windows::windows_qemu_one_shot_plan(&cwd, backend, arguments.mode)?;
             if !options.json {
-                println!("{}", plan.preview());
-                println!("Starting only after exact typed confirmation was supplied.");
+                eprintln!("{}", plan.preview());
             }
             let report = nousb_platform_windows::run_windows_qemu_one_shot_rehearsal(
                 &cwd,
@@ -958,6 +1020,26 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 println!("trust_level: {}", report.trust_level);
             }
         }
+        [cmd, scope, sub]
+            if cmd == "vm"
+                && scope == "qemu"
+                && matches!(
+                    sub.as_str(),
+                    "smoke"
+                        | "bootstrap-runtime"
+                        | "rehearse-ubuntu-netboot"
+                        | "rehearse-ubuntu-full-ram"
+                        | "rehearse-ubuntu-uefi-full-ram"
+                        | "rehearse-current-os-baseline"
+                        | "rehearse-current-os-one-shot"
+                        | "rehearse-secure-boot"
+                ) =>
+        {
+            return Err(CliError::new(
+                FailureKind::ConfirmationRefused,
+                format!("vm qemu {sub} requires typed confirmation; see nousb --help"),
+            ));
+        }
         [cmd, scope, sub] if cmd == "vm" && scope == "qemu" && sub == "acquire" => {
             let download = acquire_qemu_windows_runtime(&cwd)?;
             write_journal_entry(
@@ -1004,10 +1086,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let (inventory, _) = inspect_host()?;
             if options.json {
                 println!(
-                    "{{\"safe_default_build\":\"ok\",\"host\":\"{} {}\",\"real_boot_adapters\":\"{}\"}}",
-                    inventory.os_name,
-                    inventory.arch,
-                    if real_boot_compiled() { "compiled-in" } else { "disabled" }
+                    "{}",
+                    json!({
+                        "safe_default_build": "ok",
+                        "host": format!("{} {}", inventory.os_name, inventory.arch),
+                        "real_boot_adapters": if real_boot_compiled() { "compiled-in" } else { "disabled" },
+                    })
                 );
             } else {
                 println!("NoUSB doctor");
@@ -1025,16 +1109,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         [cmd, sub, profile] if cmd == "boot" && sub == "plan" => {
             let plan = host_boot_plan(&cwd, profile, &options)?;
-            if options.json {
-                println!("{}", plan.to_json());
-            } else {
-                print!("{}", plan.preview());
-            }
+            print_host_boot_plan(&plan, options.json);
         }
         [cmd, sub, profile, confirmation] if cmd == "boot" && sub == "arm" => {
             let plan = host_boot_plan(&cwd, profile, &options)?;
             if options.dry_run {
-                print!("{}", plan.preview());
+                print_host_boot_plan(&plan, options.json);
                 return Ok(());
             }
             let mut backend = real_boot_backend()?;
@@ -1058,11 +1138,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         [cmd, sub, profile] if cmd == "boot" && sub == "arm" => {
             let plan = host_boot_plan(&cwd, profile, &options)?;
-            return Err(format!(
-                "boot arm requires typed confirmation: nousb boot arm {profile} \"{}\"",
-                plan.confirmation_phrase
-            )
-            .into());
+            return Err(CliError::new(
+                FailureKind::ConfirmationRefused,
+                format!(
+                    "boot arm requires typed confirmation: nousb boot arm {profile} \"{}\"",
+                    plan.confirmation_phrase
+                ),
+            ));
         }
         [cmd, sub] if cmd == "boot" && sub == "status" => {
             let state = load_host_boot_state(&cwd)?;
@@ -1096,10 +1178,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         [cmd, sub] if cmd == "boot" && sub == "cleanup" => {
-            return Err(format!(
-                "boot cleanup requires typed confirmation: nousb boot cleanup \"{CLEANUP_CONFIRMATION_PHRASE}\""
-            )
-            .into());
+            return Err(CliError::new(
+                FailureKind::ConfirmationRefused,
+                format!("boot cleanup requires typed confirmation: nousb boot cleanup \"{CLEANUP_CONFIRMATION_PHRASE}\""),
+            ));
         }
         [cmd, plan_kind, profile] if cmd == "execute" => {
             let kind = parse_plan_kind(plan_kind)?;
@@ -1112,24 +1194,31 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         [cmd, plan_id] if cmd == "execute" => {
-            return Err(format!("execute now expects <plan-kind> <profile>; got {plan_id}").into());
+            return Err(CliError::usage(format!(
+                "execute now expects <plan-kind> <profile>; got {plan_id}"
+            )));
         }
         [cmd, operation_id] if cmd == "rollback" => {
-            let report = load_execution_report(&cwd, operation_id).map_err(|_| {
-                format!(
-                    "no saved report for {operation_id}; rollback of real operations requires a real adapter journal; see recovery pack"
-                )
+            let report = load_execution_report(&cwd, operation_id).map_err(|error| {
+                let mut error = CliError::from(error);
+                error.message = format!(
+                    "could not load the saved report for {operation_id}: {}; rollback of real operations requires a real adapter journal; see recovery pack",
+                    error.message
+                );
+                error
             })?;
             let assessment = assess_recovery(&report);
             if !matches!(
                 assessment.recommended,
                 RecoveryAction::Rollback | RecoveryAction::Resume
             ) {
-                return Err(format!(
-                    "{operation_id} needs no automatic rollback (recommended: {})",
-                    assessment.recommended.as_str()
-                )
-                .into());
+                return Err(CliError::new(
+                    FailureKind::PlanBlocked,
+                    format!(
+                        "{operation_id} needs no automatic rollback (recommended: {})",
+                        assessment.recommended.as_str()
+                    ),
+                ));
             }
             let rolled_back = rollback_simulated_report(&report);
             let path = save_execution_report(&cwd, &rolled_back)?;
@@ -1146,8 +1235,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         _ => {
-            print_help();
-            return Err("unknown command".into());
+            return Err(CliError::usage("unknown command; run nousb --help"));
         }
     }
     Ok(())
@@ -1155,25 +1243,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 /// Optional `[backend] [installer-mode] [scenario]` arguments of the disposable one-shot
 /// commands, in any order. Backend ids, installer modes, and scenario names never overlap.
-fn parse_one_shot_arguments(
-    arguments: &[String],
-) -> Result<OneShotArguments, Box<dyn std::error::Error>> {
+fn parse_one_shot_arguments(arguments: &[String]) -> Result<OneShotArguments, CliError> {
     let mut backend = None;
     let mut mode = None;
     let mut scenario = None;
     for argument in arguments {
         if let Some(parsed) = nousb_platform_windows::OneShotInstallerMode::parse(argument) {
             if mode.replace(parsed).is_some() {
-                return Err("give at most one installer mode".into());
+                return Err(CliError::usage("give at most one installer mode"));
             }
         } else if let Ok(parsed) = OneShotBootBackend::parse(argument) {
             if backend.replace(parsed).is_some() {
-                return Err("give at most one one-shot backend".into());
+                return Err(CliError::usage("give at most one one-shot backend"));
             }
         } else {
             let parsed = nousb_platform_windows::OneShotPowerLossPoint::parse(argument)?;
             if scenario.replace(parsed).is_some() {
-                return Err("give at most one one-shot scenario".into());
+                return Err(CliError::usage("give at most one one-shot scenario"));
             }
         }
     }
@@ -1250,9 +1336,9 @@ fn host_boot_plan(
     cwd: &Path,
     profile: &str,
     options: &CliOptions,
-) -> Result<HostBootPlan, Box<dyn std::error::Error>> {
+) -> Result<HostBootPlan, NoUsbError> {
     let facts = read_host_boot_facts(&staging_root(options))?;
-    Ok(plan_host_boot(
+    plan_host_boot(
         cwd,
         profile,
         options.iso.as_deref(),
@@ -1260,11 +1346,19 @@ fn host_boot_plan(
         &facts,
         host_boot_backend_name(),
         real_boot_compiled(),
-    )?)
+    )
+}
+
+fn print_host_boot_plan(plan: &HostBootPlan, json: bool) {
+    if json {
+        println!("{}", plan.to_json());
+    } else {
+        print!("{}", plan.preview());
+    }
 }
 
 /// The real backend for this host. Absent unless built with the matching real-boot feature.
-fn real_boot_backend() -> Result<Box<dyn HostBootBackend>, Box<dyn std::error::Error>> {
+fn real_boot_backend() -> Result<Box<dyn HostBootBackend>, NoUsbError> {
     #[cfg(all(target_os = "windows", feature = "real-windows-boot"))]
     {
         Ok(Box::new(
@@ -1283,17 +1377,17 @@ fn real_boot_backend() -> Result<Box<dyn HostBootBackend>, Box<dyn std::error::E
         all(target_os = "linux", feature = "real-linux-boot")
     )))]
     {
-        Err("this nousb build has no real boot backend (safe default build). Build with --features real-windows-boot or real-linux-boot for physical testing; see docs/PHYSICAL_TESTING.md".into())
+        Err(NoUsbError::UnsafeExecution("this nousb build has no real boot backend (safe default build). Build with --features real-windows-boot or real-linux-boot for physical testing; see docs/PHYSICAL_TESTING.md".into()))
     }
 }
 
-fn parse_plan_kind(value: &str) -> Result<OperationKind, Box<dyn std::error::Error>> {
+fn parse_plan_kind(value: &str) -> Result<OperationKind, CliError> {
     match value {
         "boot-once" => Ok(OperationKind::BootOnce),
         "dual-boot" => Ok(OperationKind::DualBoot),
         "replace-os" => Ok(OperationKind::ReplaceOs),
         "reinstall-current-os" => Ok(OperationKind::ReinstallCurrentOs),
-        _ => Err(format!("unknown plan kind: {value}").into()),
+        _ => Err(CliError::usage(format!("unknown plan kind: {value}"))),
     }
 }
 
@@ -1315,21 +1409,20 @@ fn inspect_host() -> Result<(SystemInventory, &'static str), NoUsbError> {
     }
 }
 
-fn fake_adapter(value: &str) -> Result<FakePlatformAdapter, Box<dyn std::error::Error>> {
+fn fake_adapter(value: &str) -> Result<FakePlatformAdapter, CliError> {
     match value {
         "windows-bitlocker" => Ok(FakePlatformAdapter::windows_uefi_bitlocker()),
         "linux-luks-low-space" => Ok(FakePlatformAdapter::linux_grub_luks_btrfs_low_space()),
-        _ => Err(format!(
+        _ => Err(CliError::usage(format!(
             "unknown fake scenario: {value}; expected windows-bitlocker or linux-luks-low-space"
-        )
-        .into()),
+        ))),
     }
 }
 
 fn run_simulation(
     plan: &nousb_core::OperationPlan,
     options: &CliOptions,
-) -> Result<nousb_core::ExecutionReport, Box<dyn std::error::Error>> {
+) -> Result<nousb_core::ExecutionReport, NoUsbError> {
     let config = if let Some(step_id) = &options.fail_step {
         SimulationConfig::fail_step(step_id.clone())
     } else if let Some(count) = options.interrupt_after {
@@ -1358,7 +1451,7 @@ fn report_summaries_json(reports: &[SavedExecutionReportSummary]) -> String {
     format!("[{}]", reports.join(","))
 }
 
-fn dashboard_export_json(base_dir: &Path) -> Result<String, Box<dyn std::error::Error>> {
+fn dashboard_export_json(base_dir: &Path) -> Result<String, NoUsbError> {
     let profiles: Vec<String> = built_in_profiles()
         .iter()
         .map(|profile| profile.to_json())
@@ -1464,19 +1557,29 @@ fn load_qemu_reports_json(base_dir: &Path) -> io::Result<Vec<String>> {
         .map(|path| {
             let value = fs::read_to_string(&path)?;
             let trimmed = value.trim();
-            if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("VM report {} is not a JSON object", path.display()),
-                ));
-            }
+            validate_json_object(trimmed, &format!("VM report {}", path.display()))?;
             Ok(trimmed.to_string())
         })
         .collect()
 }
 
+fn validate_json_object(value: &str, description: &str) -> io::Result<()> {
+    serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(value)
+        .map(|_| ())
+        .map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{description} is not a valid JSON object: {error}"),
+            )
+        })
+}
+
 fn escape_json_for_cli(value: &str) -> String {
     nousb_core::escape_json(value)
+}
+
+fn print_json_path(path: Option<&Path>) {
+    println!("{}", json!({"path": path.map(Path::to_string_lossy)}));
 }
 
 struct CliOptions {
@@ -1493,7 +1596,7 @@ struct CliOptions {
 }
 
 impl CliOptions {
-    fn parse(raw_args: Vec<String>) -> Result<Self, Box<dyn std::error::Error>> {
+    fn parse(raw_args: Vec<String>) -> Result<Self, CliError> {
         let mut json = false;
         let mut dry_run = false;
         let mut yes = false;
@@ -1516,28 +1619,32 @@ impl CliOptions {
                 "--interrupt-after" => {
                     index += 1;
                     let Some(value) = raw_args.get(index) else {
-                        return Err("--interrupt-after requires a count".into());
+                        return Err(CliError::usage("--interrupt-after requires a count"));
                     };
-                    interrupt_after = Some(value.parse()?);
+                    interrupt_after = Some(value.parse().map_err(|error| {
+                        CliError::usage(format!("invalid --interrupt-after count: {error}"))
+                    })?);
                 }
                 "--fail-step" => {
                     index += 1;
                     let Some(value) = raw_args.get(index) else {
-                        return Err("--fail-step requires a step id".into());
+                        return Err(CliError::usage("--fail-step requires a step id"));
                     };
                     fail_step = Some(value.clone());
                 }
                 "--sha256" => {
                     index += 1;
                     let Some(value) = raw_args.get(index) else {
-                        return Err("--sha256 requires the expected SHA-256 hex digest".into());
+                        return Err(CliError::usage(
+                            "--sha256 requires the expected SHA-256 hex digest",
+                        ));
                     };
                     sha256 = Some(value.clone());
                 }
                 "--iso" | "--staging-root" => {
                     index += 1;
                     let Some(value) = raw_args.get(index) else {
-                        return Err(format!("{arg} requires a path").into());
+                        return Err(CliError::usage(format!("{arg} requires a path")));
                     };
                     if arg == "--iso" {
                         iso = Some(PathBuf::from(value));
@@ -1546,8 +1653,9 @@ impl CliOptions {
                     }
                 }
                 "--" => {}
+                "--help" | "-h" => args.push(arg.clone()),
                 value if value.starts_with('-') => {
-                    return Err(format!("unknown option: {value}").into());
+                    return Err(CliError::usage(format!("unknown option: {value}")));
                 }
                 _ => args.push(arg.clone()),
             }
@@ -1681,96 +1789,91 @@ fn command_version(command: &str, arguments: &[&str]) -> Option<String> {
         .map(str::to_string)
 }
 
-fn print_help() {
-    println!("NoUSB OS Switcher");
-    println!();
-    println!("Commands:");
-    println!("  nousb tui");
-    println!("  nousb system inspect");
-    println!("  nousb system inspect-fake <scenario>");
-    println!("  nousb catalog list");
-    println!("  nousb catalog validate");
-    println!("  nousb workflow assess <profile>");
-    println!("  nousb workflow assess-fake <scenario> <profile>");
-    println!("  nousb image manifest <profile>");
-    println!("  nousb image probe <profile>");
-    println!("  nousb image verify-signature <profile>");
-    println!("  nousb image download <profile>");
-    println!("  nousb image verify-profile <profile> <path>");
-    println!("  nousb image verify <path> <sha256>");
-    println!("  nousb staging inspect <profile> <path>");
-    println!("  nousb staging create <profile> <path>");
-    println!("  nousb vm doctor");
-    println!("  nousb vm qemu manifest");
-    println!("  nousb vm qemu acquire");
-    println!("  nousb vm qemu plan-runtime");
-    println!("  nousb vm qemu bootstrap-runtime \"ASSEMBLE PROJECT-LOCAL QEMU RUNTIME\"");
-    println!("  nousb vm qemu plan-smoke");
-    println!("  nousb vm qemu smoke \"RUN DISPOSABLE QEMU UEFI SMOKE\"");
-    println!("  nousb vm qemu plan-ubuntu-netboot");
-    println!(
-        "  nousb vm qemu rehearse-ubuntu-netboot \"RUN DISPOSABLE UBUNTU NETBOOT RAM REHEARSAL\""
+fn print_help(json: bool) {
+    let help = format!(
+        r#"NoUSB OS Switcher
+
+Commands:
+  nousb tui
+  nousb system inspect
+  nousb system inspect-fake <scenario>
+  nousb catalog list
+  nousb catalog validate
+  nousb workflow assess <profile>
+  nousb workflow assess-fake <scenario> <profile>
+  nousb image manifest <profile>
+  nousb image probe <profile>
+  nousb image verify-signature <profile>
+  nousb image download <profile>
+  nousb image verify-profile <profile> <path>
+  nousb image verify <path> <sha256>
+  nousb staging inspect <profile> <path>
+  nousb staging create <profile> <path>
+  nousb vm doctor
+  nousb vm qemu manifest
+  nousb vm qemu acquire
+  nousb vm qemu plan-runtime
+  nousb vm qemu bootstrap-runtime "ASSEMBLE PROJECT-LOCAL QEMU RUNTIME"
+  nousb vm qemu plan-smoke
+  nousb vm qemu smoke "RUN DISPOSABLE QEMU UEFI SMOKE"
+  nousb vm qemu plan-ubuntu-netboot
+  nousb vm qemu rehearse-ubuntu-netboot "RUN DISPOSABLE UBUNTU NETBOOT RAM REHEARSAL"
+  nousb vm qemu plan-ubuntu-full-ram
+  nousb vm qemu rehearse-ubuntu-full-ram "RUN DISPOSABLE UBUNTU FULL ISO RAM REHEARSAL"
+  nousb vm qemu plan-ubuntu-uefi-full-ram
+  nousb vm qemu rehearse-ubuntu-uefi-full-ram "RUN DISPOSABLE UBUNTU UEFI FULL ISO RAM REHEARSAL"
+  nousb vm qemu plan-current-os-baseline
+  nousb vm qemu rehearse-current-os-baseline "RUN DISPOSABLE CURRENT OS UEFI BASELINE"
+  nousb vm qemu plan-secure-boot
+  nousb vm qemu rehearse-secure-boot "RUN DISPOSABLE SECURE BOOT REHEARSAL"
+  nousb vm qemu plan-current-os-one-shot [uefi-bootnext|linux-grub-reboot] [forced-failure|full-ram-installer]
+  nousb vm qemu rehearse-current-os-one-shot "RUN DISPOSABLE CURRENT OS UEFI ONE-SHOT MATRIX" [backend] [installer-mode] [scenario]
+  nousb vm rehearse <backend> <profile>
+  nousb plan boot-once <profile>
+  nousb plan dual-boot <profile>
+  nousb plan replace-os <profile>
+  nousb plan reinstall-current-os <profile>
+  nousb plan-fake <scenario> <plan-kind> <profile>
+  nousb simulate <plan-kind> <profile>
+  nousb simulate-fake <scenario> <plan-kind> <profile>
+  nousb reports list
+  nousb reports show <plan-id>
+  nousb reports recover <plan-id>
+  nousb resume <plan-id>
+  nousb diagnostics export
+  nousb dashboard export
+  nousb image status <profile>
+  nousb boot plan <profile> [--iso <path>] [--staging-root <volume-root>]
+  nousb boot plan custom --iso <linux-live.iso> [--sha256 <hex>]  (your own ISO)
+  nousb boot plan windows-11 [--iso <windows.iso>]  (plan-only, never armed)
+  nousb boot arm <profile> "BOOT ONCE INTO <profile>"  (real-boot build, elevated)
+  nousb boot status
+  nousb boot cleanup "{CLEANUP_CONFIRMATION_PHRASE}"
+  nousb execute <plan-kind> <profile>
+  nousb rollback <operation-id>
+  nousb recovery-pack create
+  nousb logs export
+  nousb journal migrate
+  nousb doctor
+
+Options:
+  --json       Print machine-readable JSON where supported
+  --dry-run    Mark plan output as a dry run
+  --yes        Only allowed for low-risk actions; never bypasses typed confirmation
+  --interrupt-after <count>
+  --fail-step <step-id>
+  --rollback   Roll back the simulated report
+  --iso <path>             ISO for boot plan/arm (default: .nousb/artifacts/...)
+  --sha256 <hex>           Expected SHA-256 of a custom ISO, from the vendor
+  --staging-root <root>    Unencrypted volume root for the ISO copy (C:\ or /)
+
+Fake scenarios:
+  windows-bitlocker
+  linux-luks-low-space"#
     );
-    println!("  nousb vm qemu plan-ubuntu-full-ram");
-    println!(
-        "  nousb vm qemu rehearse-ubuntu-full-ram \"RUN DISPOSABLE UBUNTU FULL ISO RAM REHEARSAL\""
-    );
-    println!("  nousb vm qemu plan-ubuntu-uefi-full-ram");
-    println!(
-        "  nousb vm qemu rehearse-ubuntu-uefi-full-ram \"RUN DISPOSABLE UBUNTU UEFI FULL ISO RAM REHEARSAL\""
-    );
-    println!("  nousb vm qemu plan-current-os-baseline");
-    println!(
-        "  nousb vm qemu rehearse-current-os-baseline \"RUN DISPOSABLE CURRENT OS UEFI BASELINE\""
-    );
-    println!("  nousb vm qemu plan-secure-boot");
-    println!("  nousb vm qemu rehearse-secure-boot \"RUN DISPOSABLE SECURE BOOT REHEARSAL\"");
-    println!("  nousb vm qemu plan-current-os-one-shot [uefi-bootnext|linux-grub-reboot] [forced-failure|full-ram-installer]");
-    println!(
-        "  nousb vm qemu rehearse-current-os-one-shot \"RUN DISPOSABLE CURRENT OS UEFI ONE-SHOT MATRIX\" [backend] [installer-mode] [scenario]"
-    );
-    println!("  nousb vm rehearse <backend> <profile>");
-    println!("  nousb plan boot-once <profile>");
-    println!("  nousb plan dual-boot <profile>");
-    println!("  nousb plan replace-os <profile>");
-    println!("  nousb plan reinstall-current-os <profile>");
-    println!("  nousb plan-fake <scenario> <plan-kind> <profile>");
-    println!("  nousb simulate <plan-kind> <profile>");
-    println!("  nousb simulate-fake <scenario> <plan-kind> <profile>");
-    println!("  nousb reports list");
-    println!("  nousb reports show <plan-id>");
-    println!("  nousb reports recover <plan-id>");
-    println!("  nousb resume <plan-id>");
-    println!("  nousb diagnostics export");
-    println!("  nousb dashboard export");
-    println!("  nousb image status <profile>");
-    println!("  nousb boot plan <profile> [--iso <path>] [--staging-root <volume-root>]");
-    println!("  nousb boot plan custom --iso <linux-live.iso> [--sha256 <hex>]  (your own ISO)");
-    println!("  nousb boot plan windows-11 [--iso <windows.iso>]  (plan-only, never armed)");
-    println!(
-        "  nousb boot arm <profile> \"BOOT ONCE INTO <profile>\"  (real-boot build, elevated)"
-    );
-    println!("  nousb boot status");
-    println!("  nousb boot cleanup \"{CLEANUP_CONFIRMATION_PHRASE}\"");
-    println!("  nousb execute <plan-kind> <profile>");
-    println!("  nousb rollback <operation-id>");
-    println!("  nousb recovery-pack create");
-    println!("  nousb logs export");
-    println!("  nousb journal migrate");
-    println!("  nousb doctor");
-    println!();
-    println!("Options:");
-    println!("  --json       Print machine-readable JSON where supported");
-    println!("  --dry-run    Mark plan output as a dry run");
-    println!("  --yes        Only allowed for low-risk actions; never bypasses typed confirmation");
-    println!("  --interrupt-after <count>");
-    println!("  --fail-step <step-id>");
-    println!("  --rollback   Roll back the simulated report");
-    println!("  --iso <path>             ISO for boot plan/arm (default: .nousb/artifacts/...)");
-    println!("  --sha256 <hex>           Expected SHA-256 of a custom ISO, from the vendor");
-    println!("  --staging-root <root>    Unencrypted volume root for the ISO copy (C:\\ or /)");
-    println!();
-    println!("Fake scenarios:");
-    println!("  windows-bitlocker");
-    println!("  linux-luks-low-space");
+    if json {
+        println!("{}", json!({"help": help}));
+    } else {
+        println!("{help}");
+    }
 }

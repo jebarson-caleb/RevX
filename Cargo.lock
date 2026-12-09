@@ -1282,6 +1282,7 @@ dependencies = [
  "nousb-core",
  "nousb-platform-linux",
  "nousb-platform-windows",
+ "serde_json",
 ]
 
 [[package]]

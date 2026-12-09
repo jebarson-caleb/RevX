@@ -217,7 +217,7 @@ pub fn fetch_https_bytes(url: &str) -> Result<Vec<u8>, NoUsbError> {
 pub fn verify_profile_signature(profile_id: &str) -> Result<SignatureVerification, NoUsbError> {
     let profile = find_profile(profile_id)?;
     let key_id = profile.signing_key.clone().ok_or_else(|| {
-        NoUsbError::ArtifactUnavailable(format!(
+        NoUsbError::Verification(format!(
             "{profile_id} has no pinned vendor signing key; its digest cannot be signature-checked"
         ))
     })?;

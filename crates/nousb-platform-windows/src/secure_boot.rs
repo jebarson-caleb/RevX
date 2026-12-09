@@ -379,7 +379,7 @@ pub fn run_windows_qemu_secure_boot_rehearsal(
 ) -> Result<WindowsQemuSecureBootReport, NoUsbError> {
     let plan = windows_qemu_secure_boot_plan(base_dir)?;
     if confirmation.trim() != plan.typed_confirmation {
-        return Err(NoUsbError::UnsafeExecution(format!(
+        return Err(NoUsbError::ConfirmationRefused(format!(
             "type exactly: {}",
             plan.typed_confirmation
         )));

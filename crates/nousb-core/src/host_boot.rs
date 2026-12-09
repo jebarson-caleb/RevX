@@ -1262,7 +1262,7 @@ fn arm_with_extractor(
     extract: LoaderExtractor<'_>,
 ) -> Result<HostBootState, NoUsbError> {
     if confirmation != plan.confirmation_phrase {
-        return Err(NoUsbError::UnsafeExecution(format!(
+        return Err(NoUsbError::ConfirmationRefused(format!(
             "typed confirmation must be exactly \"{}\"",
             plan.confirmation_phrase
         )));
@@ -1557,7 +1557,7 @@ pub fn cleanup_host_one_shot(
     confirmation: &str,
 ) -> Result<HostBootState, NoUsbError> {
     if confirmation != CLEANUP_CONFIRMATION_PHRASE {
-        return Err(NoUsbError::UnsafeExecution(format!(
+        return Err(NoUsbError::ConfirmationRefused(format!(
             "typed confirmation must be exactly \"{CLEANUP_CONFIRMATION_PHRASE}\""
         )));
     }

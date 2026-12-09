@@ -1179,7 +1179,7 @@ pub fn run_windows_qemu_runtime_bootstrap(
 ) -> Result<WindowsQemuRuntimeBootstrapReport, NoUsbError> {
     let plan = windows_qemu_runtime_bootstrap_plan(base_dir)?;
     if confirmation.trim() != plan.typed_confirmation {
-        return Err(NoUsbError::UnsafeExecution(format!(
+        return Err(NoUsbError::ConfirmationRefused(format!(
             "type exactly: {}",
             plan.typed_confirmation
         )));
@@ -2056,7 +2056,7 @@ pub fn run_windows_qemu_one_shot_rehearsal(
         }
     }
     if confirmation.trim() != plan.typed_confirmation {
-        return Err(NoUsbError::UnsafeExecution(format!(
+        return Err(NoUsbError::ConfirmationRefused(format!(
             "type exactly: {}",
             plan.typed_confirmation
         )));

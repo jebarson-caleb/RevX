@@ -1685,7 +1685,7 @@ impl PlatformAdapter for FakePlatformAdapter {
 
 pub fn execute_plan_safe(plan: &OperationPlan, yes: bool) -> Result<ExecutionOutcome, NoUsbError> {
     if yes && !plan.confirmation.permits_yes_flag(plan.risk) {
-        return Err(NoUsbError::UnsafeExecution(format!(
+        return Err(NoUsbError::ConfirmationRefused(format!(
             "--yes cannot approve {} risk plan {}; typed confirmation is required",
             plan.risk, plan.id
         )));
@@ -1706,6 +1706,7 @@ pub enum NoUsbError {
     UnknownProfile(String),
     ProfileParse(String),
     UnsafeExecution(String),
+    ConfirmationRefused(String),
     InvalidInput(String),
 }
 
@@ -1721,6 +1722,7 @@ impl fmt::Display for NoUsbError {
             NoUsbError::UnknownProfile(value) => write!(f, "unknown installer profile: {value}"),
             NoUsbError::ProfileParse(value) => write!(f, "profile parse error: {value}"),
             NoUsbError::UnsafeExecution(value) => write!(f, "unsafe execution blocked: {value}"),
+            NoUsbError::ConfirmationRefused(value) => write!(f, "confirmation refused: {value}"),
             NoUsbError::InvalidInput(value) => write!(f, "invalid input: {value}"),
         }
     }
@@ -3767,7 +3769,7 @@ post_boot_instructions = "None"
     fn yes_flag_cannot_approve_critical_plan() {
         let plan = plan_operation(OperationKind::ReplaceOs, Some("ubuntu-24.04-desktop")).unwrap();
         let result = execute_plan_safe(&plan, true);
-        assert!(matches!(result, Err(NoUsbError::UnsafeExecution(_))));
+        assert!(matches!(result, Err(NoUsbError::ConfirmationRefused(_))));
     }
 
     #[test]

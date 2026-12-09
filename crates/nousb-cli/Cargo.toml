@@ -12,6 +12,7 @@ publish.workspace = true
 nousb-core = { path = "../nousb-core" }
 nousb-platform-linux = { path = "../nousb-platform-linux" }
 nousb-platform-windows = { path = "../nousb-platform-windows" }
+serde_json = "1.0.145"
 
 # Default builds stay non-destructive. These opt-in features compile the real one-shot boot
 # backends used for physical testing; see docs/PHYSICAL_TESTING.md.
