@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     permissions:
@@ -146,12 +150,14 @@ jobs:
       - run: nix build --no-write-lock-file
       - run: ./result/bin/nousb --json doctor | grep -q '"real_boot_adapters":"disabled"'
 
-  publish:
+  assemble:
     if: github.ref_type == 'tag'
     needs: [build, distro-smoke, arch, nix]
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -164,21 +170,11 @@ jobs:
           sha256sum -- * > "$RUNNER_TEMP/SHA256SUMS"
           mv "$RUNNER_TEMP/SHA256SUMS" SHA256SUMS
           sha256sum -c SHA256SUMS
-      - name: Draft release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          cat > "$RUNNER_TEMP/release-notes.md" <<EOF
-          This release contains the NoUSB CLI and TUI for x86-64 systems. It includes distinct CLI exit codes and installer profile provenance.
-
-          - Debian and Ubuntu use the .deb package.
-          - Fedora uses the .rpm package. Other glibc-based distributions can use the portable Linux tarball.
-          - Arch Linux can install the .pkg.tar.zst package. The AUR recipe archive contains the PKGBUILD and .SRCINFO.
-          - Nix users can install from the flake at github:jebarson-caleb/RevX/$GITHUB_REF_NAME.
-          - Windows can run nousb.exe directly. The ZIP also includes the licenses and documentation.
-
-          Builds use the default safety configuration. Verify release assets using SHA256SUMS and GitHub build-provenance attestations. Authenticode and maintainer package signatures are pending.
-          EOF
-          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --draft --title "NoUSB OS Switcher $GITHUB_REF_NAME" \
-            --notes-file "$RUNNER_TEMP/release-notes.md"
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: dist/*
+          if-no-files-found: error

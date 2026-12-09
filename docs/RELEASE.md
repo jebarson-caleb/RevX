@@ -16,7 +16,7 @@ Push a `release-v<version>` branch to build and test the release assets. After C
 
 The workflow builds the x86-64 CLI and TUI on Ubuntu 22.04 and Windows. The Ubuntu runner supplies a glibc 2.35 baseline, and the Debian package records the glibc version required by the actual binary. CI installs the packages on Debian 12, Ubuntu 22.04, Fedora 44, and Arch Linux, builds the Nix flake, and runs `nousb --json doctor` to check that real boot adapters are disabled.
 
-The tagged run attests each binary and package, verifies `SHA256SUMS`, and opens a GitHub draft after the package checks pass. See the [packaging guide](../packaging/README.md) for the artifact names and install commands. A maintainer reviews the draft before publication.
+The tagged run attests each binary and package, verifies and attests `SHA256SUMS`, and uploads a `release-assets` bundle. The maintainer downloads that bundle and attaches its files to a GitHub draft under their account. See the [packaging guide](../packaging/README.md) for the artifact names and install commands.
 
 ## Signing (requires maintainer credentials; not yet automated)
 

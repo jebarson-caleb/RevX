@@ -4,8 +4,11 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.1.0]
+
 ### Added
 
+- Safe planning, verified acquisition and staging, disposable-VM rehearsal evidence, and simulated execution in the default build.
 - Machine-readable CLI exit codes and installer manifest provenance for the Ubuntu and Fedora profiles.
 - x86-64 release packages for Debian, Ubuntu, Fedora, and Arch Linux, an AUR recipe, a Nix flake, and a standalone Windows executable.
 
@@ -31,8 +34,4 @@ All notable changes to this project are documented here. The format follows [Kee
 
 - `nousb doctor` reports whether real boot adapters are compiled in.
 - The checked-in desktop preview fixture no longer contains local file-system paths.
-- Installer profiles are now parsed with `toml` and `serde` instead of a hand-written parser. Unknown fields in a profile are rejected, and a snapshot test pins the parsed contents of every embedded profile. The profile files and `catalog validate` output are unchanged.
-
-## [0.1.0]
-
-- Safe planning, verified acquisition and staging, disposable-VM rehearsal evidence, and simulated execution. No host boot changes.
+- Installer profiles use `toml` and `serde` for parsing. The parser rejects unknown fields, and a snapshot test pins the parsed contents of every embedded profile.
