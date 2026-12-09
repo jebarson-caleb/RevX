@@ -22,3 +22,8 @@ bootloader_paths = ["/EFI/BOOT/BOOTX64.EFI"]
 secure_boot_notes = "Use official Fedora media and verify the signed checksum document."
 known_limitations = ["Real boot changes remain disabled in the default build.", "The current staging model does not yet declare Fedora kernel/initrd paths."]
 post_boot_instructions = "Use the official Fedora live environment to try or install Fedora Workstation."
+
+[provenance]
+pinned_on = 2026-07-21
+signing_key_fingerprint = "36F612DCF27F7D1A48A835E4DBFCF71C6D9F90A6"
+signing_key_url = "https://fedoraproject.org/security/"

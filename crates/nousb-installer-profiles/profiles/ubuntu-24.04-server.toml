@@ -22,3 +22,8 @@ bootloader_paths = ["/EFI/BOOT/BOOTX64.EFI", "/EFI/BOOT/grubx64.efi", "/EFI/BOOT
 secure_boot_notes = "Use official signed Ubuntu boot assets. Stop if firmware rejects them."
 known_limitations = ["Real host boot changes remain disabled in the default build.", "The live server ISO is used to prove the network-to-RAM installer path; it does not install a desktop environment by default."]
 post_boot_instructions = "Use the official Subiquity installer interactively; never expose a host disk until the disposable recovery matrix passes."
+
+[provenance]
+pinned_on = 2026-07-21
+signing_key_fingerprint = "843938DF228D22F7B3742BC0D94AA3F0EFE21092"
+signing_key_url = "https://ubuntu.com/tutorials/how-to-verify-ubuntu"

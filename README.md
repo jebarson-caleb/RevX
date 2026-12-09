@@ -66,6 +66,8 @@ cargo run -p nousb -- --dry-run plan replace-os ubuntu-24.04-desktop
 cargo run -p nousb -- recovery-pack create
 ```
 
+`nousb image manifest <profile>` shows the vendor checksum and signature URLs, signing-key fingerprint and publication URL, and the date the pin was first recorded. Fedora publishes a clear-signed checksum file, so its checksum and signature URLs are the same. Add `reviewed_by` under `[provenance]` when a review is documented. `nousb catalog validate` warns about missing provenance or reviewer metadata and checks any declared provenance against the embedded signing key.
+
 ## Resuming Work
 
 Start with `START_HERE.md`, then `TODO.md` and `docs/HANDOFF.md`. They capture the current project state, verified commands, next steps, and a fresh-chat prompt.

@@ -269,6 +269,7 @@ pub struct InstallerProfile {
     pub signature_url: Option<String>,
     /// Id of the pinned vendor key that signs the checksum document (see `provenance`).
     pub signing_key: Option<String>,
+    pub provenance: Option<ProfileProvenance>,
     pub homepage: String,
     pub license_notes: String,
     pub supported_platforms: Vec<String>,
@@ -282,6 +283,27 @@ pub struct InstallerProfile {
     pub post_boot_instructions: String,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileProvenance {
+    pub pinned_on: toml::value::Date,
+    pub signing_key_fingerprint: String,
+    pub signing_key_url: String,
+    pub reviewed_by: Option<String>,
+}
+
+fn provenance_json(provenance: Option<&ProfileProvenance>) -> serde_json::Value {
+    match provenance {
+        Some(provenance) => serde_json::json!({
+            "pinned_on": provenance.pinned_on.to_string(),
+            "signing_key_fingerprint": provenance.signing_key_fingerprint,
+            "signing_key_url": provenance.signing_key_url,
+            "reviewed_by": provenance.reviewed_by,
+        }),
+        None => serde_json::Value::Null,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ArtifactManifest {
     pub profile_id: String,
@@ -289,6 +311,7 @@ pub struct ArtifactManifest {
     pub source_url: String,
     pub checksum_url: String,
     pub signature_url: Option<String>,
+    pub provenance: Option<ProfileProvenance>,
     pub sha256: String,
     pub size_bytes: u64,
 }
@@ -296,12 +319,13 @@ pub struct ArtifactManifest {
 impl ArtifactManifest {
     pub fn to_json(&self) -> String {
         format!(
-            "{{{},{},{},{},\"signature_url\":{},{},\"size_bytes\":{}}}",
+            "{{{},{},{},{},\"signature_url\":{},\"provenance\":{},{},\"size_bytes\":{}}}",
             json_pair("profile_id", &self.profile_id),
             json_pair("filename", &self.filename),
             json_pair("source_url", &self.source_url),
             json_pair("checksum_url", &self.checksum_url),
             json_optional_value(self.signature_url.as_deref()),
+            provenance_json(self.provenance.as_ref()),
             json_pair("sha256", &self.sha256),
             self.size_bytes
         )
@@ -913,7 +937,7 @@ impl InstallerProfile {
             .map(|strategy| strategy.as_str().to_string())
             .collect();
         format!(
-            "{{{},{},{},{},{},{},{},{},{},\"artifact_filename\":{},\"artifact_size_bytes\":{},\"signature_url\":{},\"signing_key\":{}, {},{},\"supported_platforms\":{},\"supported_staging_strategies\":{},\"required_free_space_gb\":{},\"extraction_rules\":{},\"kernel_initrd_paths\":{},\"bootloader_paths\":{}, {},\"known_limitations\":{}, {}}}",
+            "{{{},{},{},{},{},{},{},{},{},\"artifact_filename\":{},\"artifact_size_bytes\":{},\"signature_url\":{},\"signing_key\":{},\"provenance\":{}, {},{},\"supported_platforms\":{},\"supported_staging_strategies\":{},\"required_free_space_gb\":{},\"extraction_rules\":{},\"kernel_initrd_paths\":{},\"bootloader_paths\":{}, {},\"known_limitations\":{}, {}}}",
             json_pair("schema_version", &self.schema_version),
             json_pair("id", &self.id),
             json_pair("name", &self.name),
@@ -929,6 +953,7 @@ impl InstallerProfile {
                 .unwrap_or_else(|| "null".into()),
             json_optional_value(self.signature_url.as_deref()),
             json_optional_value(self.signing_key.as_deref()),
+            provenance_json(self.provenance.as_ref()),
             json_pair("homepage", &self.homepage),
             json_pair("license_notes", &self.license_notes),
             json_string_array(&self.supported_platforms),
@@ -1753,6 +1778,7 @@ pub fn built_in_profiles() -> Vec<InstallerProfile> {
             artifact_size_bytes: None,
             signature_url: None,
             signing_key: None,
+            provenance: None,
             homepage: "about:blank".into(),
             license_notes: "Catalog parsing failed.".into(),
             supported_platforms: vec![],
@@ -1799,6 +1825,7 @@ struct RawInstallerProfile {
     artifact_size_bytes: Option<RawSize>,
     signature_url: Option<String>,
     signing_key: Option<String>,
+    provenance: Option<ProfileProvenance>,
     homepage: String,
     license_notes: String,
     supported_platforms: Vec<String>,
@@ -1848,6 +1875,7 @@ pub fn parse_installer_profile(source: &str) -> Result<InstallerProfile, NoUsbEr
         artifact_size_bytes,
         signature_url: non_empty(raw.signature_url),
         signing_key: non_empty(raw.signing_key),
+        provenance: raw.provenance,
         homepage: raw.homepage,
         license_notes: raw.license_notes,
         supported_platforms: raw.supported_platforms,
@@ -1869,8 +1897,54 @@ pub fn parse_installer_profile(source: &str) -> Result<InstallerProfile, NoUsbEr
 }
 
 pub fn validate_profile(profile: &InstallerProfile) -> Result<(), NoUsbError> {
-    if let Some(key) = profile.signing_key.as_deref() {
-        pinned_signing_key(key)?;
+    let key = profile
+        .signing_key
+        .as_deref()
+        .map(pinned_signing_key)
+        .transpose()?;
+    if let Some(provenance) = &profile.provenance {
+        let key = key.ok_or_else(|| {
+            NoUsbError::ProfileParse(format!(
+                "{} provenance requires a pinned signing_key",
+                profile.id
+            ))
+        })?;
+        if !provenance
+            .signing_key_fingerprint
+            .eq_ignore_ascii_case(key.fingerprint)
+            || provenance.signing_key_url != key.published_at
+        {
+            return Err(NoUsbError::ProfileParse(format!(
+                "{} provenance fingerprint and publication URL must match signing_key {}",
+                profile.id, key.id
+            )));
+        }
+        for (field, value) in [
+            ("checksum_url", Some(profile.checksum_url.as_str())),
+            ("signature_url", profile.signature_url.as_deref()),
+        ] {
+            if !value.is_some_and(|url| {
+                is_https_url(url)
+                    && reqwest::Url::parse(url).is_ok_and(|url| {
+                        url.has_host() && url.username().is_empty() && url.password().is_none()
+                    })
+            }) {
+                return Err(NoUsbError::ProfileParse(format!(
+                    "{} provenance requires a valid HTTPS {field}",
+                    profile.id
+                )));
+            }
+        }
+        if provenance
+            .reviewed_by
+            .as_deref()
+            .is_some_and(|name| name.trim().is_empty() || name.chars().any(char::is_control))
+        {
+            return Err(NoUsbError::ProfileParse(format!(
+                "{} provenance reviewed_by must contain a reviewer name",
+                profile.id
+            )));
+        }
     }
     if profile.schema_version != "1" {
         return Err(NoUsbError::ProfileParse(format!(
@@ -1961,6 +2035,7 @@ pub fn artifact_manifest(profile_id: &str) -> Result<ArtifactManifest, NoUsbErro
         source_url: profile.source_url,
         checksum_url: profile.checksum_url,
         signature_url: profile.signature_url,
+        provenance: profile.provenance,
         sha256: profile.sha256.to_ascii_lowercase(),
         size_bytes,
     })
@@ -3703,6 +3778,85 @@ mod tests {
     }
 
     #[test]
+    fn profile_provenance_is_optional_and_must_match_the_vendor_key() {
+        let source =
+            include_str!("../../nousb-installer-profiles/profiles/ubuntu-24.04-server.toml");
+        let (legacy, _) = source.split_once("[provenance]").unwrap();
+        assert!(parse_installer_profile(legacy)
+            .unwrap()
+            .provenance
+            .is_none());
+        let reviewed = format!("{source}\nreviewed_by = \"A reviewer\"\n");
+        assert_eq!(
+            parse_installer_profile(&reviewed)
+                .unwrap()
+                .provenance
+                .unwrap()
+                .reviewed_by
+                .as_deref(),
+            Some("A reviewer")
+        );
+
+        for (original, invalid) in [
+            ("pinned_on = 2026-07-21", "pinned_on = 2026-02-29"),
+            (
+                "843938DF228D22F7B3742BC0D94AA3F0EFE21092",
+                "0000000000000000000000000000000000000000",
+            ),
+            (
+                "https://ubuntu.com/tutorials/how-to-verify-ubuntu",
+                "https://example.invalid/keys",
+            ),
+            (
+                "https://releases.ubuntu.com/24.04/SHA256SUMS.gpg",
+                "http://releases.ubuntu.com/24.04/SHA256SUMS.gpg",
+            ),
+        ] {
+            assert!(source.contains(original));
+            let invalid_profile = source.replace(original, invalid);
+            assert!(
+                matches!(
+                    parse_installer_profile(&invalid_profile),
+                    Err(NoUsbError::ProfileParse(_))
+                ),
+                "accepted {invalid}"
+            );
+        }
+        assert!(matches!(
+            parse_installer_profile(&format!("{source}\nreviewed_by = \" \"\n")),
+            Err(NoUsbError::ProfileParse(_))
+        ));
+    }
+
+    #[test]
+    fn manifest_json_exposes_provenance_for_the_pinned_installers() {
+        for id in [
+            "ubuntu-24.04-desktop",
+            "ubuntu-24.04-server",
+            "fedora-44-workstation",
+        ] {
+            let manifest = artifact_manifest(id).unwrap();
+            let json: serde_json::Value = serde_json::from_str(&manifest.to_json()).unwrap();
+            let provenance = &json["provenance"];
+            assert_eq!(provenance["pinned_on"], "2026-07-21");
+            assert_eq!(
+                provenance["signing_key_fingerprint"]
+                    .as_str()
+                    .unwrap()
+                    .len(),
+                40
+            );
+            assert!(provenance["signing_key_url"]
+                .as_str()
+                .unwrap()
+                .starts_with("https://"));
+            assert!(provenance["reviewed_by"].is_null());
+            assert!(json["checksum_url"].is_string());
+            assert!(json["signature_url"].is_string());
+        }
+    }
+
+    #[test]
     fn profile_validation_rejects_empty_platforms() {
         let source = r#"
 schema_version = "1"
@@ -4082,6 +4236,7 @@ post_boot_instructions = "None"
             source_url: "https://example.invalid/fixture.iso".into(),
             checksum_url: "https://example.invalid/SHA256SUMS".into(),
             signature_url: None,
+            provenance: None,
             sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into(),
             size_bytes: 3,
         };
@@ -4208,6 +4363,7 @@ post_boot_instructions = "None"
             source_url: "https://example.invalid/fixture.iso".into(),
             checksum_url: "https://example.invalid/SHA256SUMS".into(),
             signature_url: None,
+            provenance: None,
             sha256: digest.clone(),
             size_bytes: fs::metadata(&artifact_path).unwrap().len(),
         };

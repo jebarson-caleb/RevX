@@ -21,6 +21,18 @@
         signing_key: Some(
             "ubuntu-cdimage-2012",
         ),
+        provenance: Some(
+            ProfileProvenance {
+                pinned_on: Date {
+                    year: 2026,
+                    month: 7,
+                    day: 21,
+                },
+                signing_key_fingerprint: "843938DF228D22F7B3742BC0D94AA3F0EFE21092",
+                signing_key_url: "https://ubuntu.com/tutorials/how-to-verify-ubuntu",
+                reviewed_by: None,
+            },
+        ),
         homepage: "https://ubuntu.com",
         license_notes: "Use Canonical's official download and license terms.",
         supported_platforms: [
@@ -72,6 +84,18 @@
         ),
         signing_key: Some(
             "ubuntu-cdimage-2012",
+        ),
+        provenance: Some(
+            ProfileProvenance {
+                pinned_on: Date {
+                    year: 2026,
+                    month: 7,
+                    day: 21,
+                },
+                signing_key_fingerprint: "843938DF228D22F7B3742BC0D94AA3F0EFE21092",
+                signing_key_url: "https://ubuntu.com/tutorials/how-to-verify-ubuntu",
+                reviewed_by: None,
+            },
         ),
         homepage: "https://ubuntu.com/server",
         license_notes: "Use Canonical's official download and license terms.",
@@ -126,6 +150,18 @@
         signing_key: Some(
             "fedora-44",
         ),
+        provenance: Some(
+            ProfileProvenance {
+                pinned_on: Date {
+                    year: 2026,
+                    month: 7,
+                    day: 21,
+                },
+                signing_key_fingerprint: "36F612DCF27F7D1A48A835E4DBFCF71C6D9F90A6",
+                signing_key_url: "https://fedoraproject.org/security/",
+                reviewed_by: None,
+            },
+        ),
         homepage: "https://fedoraproject.org/workstation/",
         license_notes: "Use Fedora's official download, OpenPGP signature, and licensing information.",
         supported_platforms: [
@@ -165,6 +201,7 @@
         artifact_size_bytes: None,
         signature_url: None,
         signing_key: None,
+        provenance: None,
         homepage: "https://www.microsoft.com/windows",
         license_notes: "Use Microsoft's official installer, activation, and license terms.",
         supported_platforms: [

@@ -296,6 +296,27 @@ fn ubuntu_server_manifest_is_machine_readable_and_pinned() {
 }
 
 #[test]
+fn catalog_validate_warns_about_missing_provenance_without_failing() {
+    let output = nousb()
+        .args(["--json", "catalog", "validate"])
+        .output()
+        .expect("run nousb catalog validate");
+
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
+    assert!(stdout.contains("\"valid\":true"));
+    assert!(stdout.contains("\"warnings\":["));
+    for warning in [
+        "windows-11 has no installer pin provenance",
+        "fedora-44-workstation has no recorded installer pin reviewer",
+    ] {
+        assert!(stdout.contains(warning));
+        assert!(stderr.contains(warning));
+    }
+}
+
+#[test]
 fn vendor_mediated_image_download_fails_closed() {
     let output = nousb()
         .args(["image", "manifest", "windows-11"])

@@ -183,11 +183,30 @@ fn run() -> Result<(), CliError> {
         }
         [cmd, sub] if cmd == "catalog" && sub == "validate" => {
             let profiles = embedded_profiles()?;
+            let warnings: Vec<_> = profiles
+                .iter()
+                .filter_map(|profile| match &profile.provenance {
+                    None => Some(format!("{} has no installer pin provenance", profile.id)),
+                    Some(provenance) if provenance.reviewed_by.is_none() => Some(format!(
+                        "{} has no recorded installer pin reviewer",
+                        profile.id
+                    )),
+                    Some(_) => None,
+                })
+                .collect();
+            for warning in &warnings {
+                eprintln!("warning: {warning}");
+            }
             if options.json {
                 let profile_ids: Vec<_> = profiles.iter().map(|profile| &profile.id).collect();
                 println!(
                     "{}",
-                    json!({"valid": true, "profile_count": profiles.len(), "profile_ids": profile_ids})
+                    json!({
+                        "valid": true,
+                        "profile_count": profiles.len(),
+                        "profile_ids": profile_ids,
+                        "warnings": warnings,
+                    })
                 );
             } else {
                 println!("catalog valid: {} profiles", profiles.len());
@@ -303,8 +322,24 @@ fn run() -> Result<(), CliError> {
                 println!("profile: {}", manifest.profile_id);
                 println!("filename: {}", manifest.filename);
                 println!("source: {}", manifest.source_url);
+                println!("checksum document: {}", manifest.checksum_url);
+                if let Some(signature_url) = &manifest.signature_url {
+                    println!("checksum signature: {signature_url}");
+                }
                 println!("size_bytes: {}", manifest.size_bytes);
                 println!("sha256: {}", manifest.sha256);
+                if let Some(provenance) = &manifest.provenance {
+                    println!("pinned on: {}", provenance.pinned_on);
+                    println!(
+                        "signing key fingerprint: {}",
+                        provenance.signing_key_fingerprint
+                    );
+                    println!("signing key publication: {}", provenance.signing_key_url);
+                    println!(
+                        "pin reviewer: {}",
+                        provenance.reviewed_by.as_deref().unwrap_or("unrecorded")
+                    );
+                }
             }
         }
         [cmd, sub, profile] if cmd == "image" && sub == "verify-signature" => {

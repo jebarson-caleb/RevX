@@ -287,15 +287,17 @@ mod tests {
     }
 
     #[test]
-    fn ubuntu_detached_signature_verifies_and_lists_the_pinned_server_digest() {
+    fn ubuntu_detached_signature_verifies_and_lists_both_pinned_digests() {
         let key = pinned_signing_key("ubuntu-cdimage-2012").unwrap();
         verify_detached_signature(key, UBUNTU_SHA256SUMS, UBUNTU_SHA256SUMS_GPG).unwrap();
-        let server = find_profile("ubuntu-24.04-server").unwrap();
-        assert!(checksum_document_lists(
-            &String::from_utf8_lossy(UBUNTU_SHA256SUMS),
-            server.artifact_filename.as_deref().unwrap(),
-            &server.sha256,
-        ));
+        for id in ["ubuntu-24.04-desktop", "ubuntu-24.04-server"] {
+            let profile = find_profile(id).unwrap();
+            assert!(checksum_document_lists(
+                &String::from_utf8_lossy(UBUNTU_SHA256SUMS),
+                profile.artifact_filename.as_deref().unwrap(),
+                &profile.sha256,
+            ));
+        }
 
         let mut tampered = UBUNTU_SHA256SUMS.to_vec();
         tampered[0] ^= 1;
