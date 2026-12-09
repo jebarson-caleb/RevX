@@ -1,0 +1,21 @@
+pkgname=nousb-bin
+pkgver=@VERSION@
+pkgrel=1
+pkgdesc='Safe-first CLI and TUI for planning OS installer staging'
+arch=('x86_64')
+url='https://github.com/jebarson-caleb/RevX'
+license=('Apache-2.0 OR MIT')
+depends=('glibc' 'gcc-libs' 'ca-certificates')
+provides=('nousb')
+conflicts=('nousb')
+options=('!strip')
+_archive="nousb-v${pkgver}-x86_64-linux"
+source=("${url}/releases/download/v${pkgver}/${_archive}.tar.gz")
+sha256sums=('@SHA256@')
+
+package() {
+    cd "$srcdir/$_archive"
+    install -Dm755 nousb "$pkgdir/usr/bin/nousb"
+    install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" LICENSE-APACHE LICENSE-MIT
+    install -Dm644 -t "$pkgdir/usr/share/doc/$pkgname" README.md CHANGELOG.md SAFETY_MODEL.md
+}

@@ -2,58 +2,156 @@ name: release
 
 on:
   push:
-    tags:
-      - "v*"
+    branches: ['release-v*']
+    tags: ['v*']
 
 permissions:
-  contents: write
-  id-token: write
-  attestations: write
+  contents: read
 
 jobs:
   build:
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     strategy:
       matrix:
         include:
-          - os: ubuntu-latest
-            target: x86_64-linux
-            binary: nousb
-            archive: tar.gz
+          - os: ubuntu-22.04
+            platform: linux
           - os: windows-latest
-            target: x86_64-windows
-            binary: nousb.exe
-            archive: zip
+            platform: windows
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      # Default features only: release builds never enable real boot or destructive features.
-      - run: cargo build --release --locked -p nousb
-      - run: cargo test --workspace --locked
-      - name: Package
+      - name: Check release version
         shell: bash
         run: |
-          name="nousb-${GITHUB_REF_NAME}-${{ matrix.target }}"
-          mkdir -p "dist/$name"
-          cp "target/release/${{ matrix.binary }}" README.md LICENSE-APACHE LICENSE-MIT CHANGELOG.md docs/SAFETY_MODEL.md "dist/$name/"
-          cd dist
-          if [ "${{ matrix.archive }}" = "zip" ]; then
-            7z a "$name.zip" "$name" >/dev/null
-          else
-            tar -czf "$name.tar.gz" "$name"
-          fi
-          rm -rf "$name"
+          tag="${GITHUB_REF_NAME#release-}"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          version=$(cargo metadata --no-deps --locked --format-version 1 | jq -er '.packages[] | select(.name == "nousb") | .version')
+          test "$tag" = "v$version"
+          echo "NOUSB_VERSION=$version" >> "$GITHUB_ENV"
+      - run: cargo build --release --locked --no-default-features -p nousb
+      - run: cargo test --workspace --locked
+      - name: Package Linux
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends rpm
+          bash packaging/package-linux.sh "$NOUSB_VERSION" target/release/nousb dist
+      - name: Package Windows
+        if: matrix.platform == 'windows'
+        shell: bash
+        run: |
+          name="nousb-v$NOUSB_VERSION-x86_64-windows"
+          mkdir -p dist "$RUNNER_TEMP/$name"
+          cp target/release/nousb.exe dist/nousb.exe
+          cp target/release/nousb.exe README.md LICENSE-APACHE LICENSE-MIT CHANGELOG.md docs/SAFETY_MODEL.md "$RUNNER_TEMP/$name/"
+          (cd "$RUNNER_TEMP" && 7z a "$name.zip" "$name" >/dev/null)
+          mv "$RUNNER_TEMP/$name.zip" dist/
+          ./dist/nousb.exe --json doctor | grep -q '"real_boot_adapters":"disabled"'
       - uses: actions/attest-build-provenance@v2
+        if: github.ref_type == 'tag'
         with:
           subject-path: dist/*
       - uses: actions/upload-artifact@v4
         with:
-          name: dist-${{ matrix.target }}
+          name: dist-${{ matrix.platform }}
           path: dist/*
+          if-no-files-found: error
 
-  publish:
+  distro-smoke:
     needs: build
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - image: ubuntu:22.04
+            install: 'apt-get update && apt-get install -y --no-install-recommends /dist/*.deb'
+          - image: debian:12
+            install: 'apt-get update && apt-get install -y --no-install-recommends /dist/*.deb'
+          - image: fedora:44
+            install: 'dnf -y install /dist/*.rpm'
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-linux
+          path: dist
+      - name: Install and smoke-test
+        env:
+          DISTRO_IMAGE: ${{ matrix.image }}
+          INSTALL_PACKAGE: ${{ matrix.install }}
+        run: |
+          docker run --rm -v "$PWD/dist:/dist:ro" "$DISTRO_IMAGE" sh -ec "
+            $INSTALL_PACKAGE
+            nousb --json doctor | grep -q '\"real_boot_adapters\":\"disabled\"'
+          "
+
+  arch:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-linux
+          path: linux
+      - name: Verify the AUR recipe and build the Arch package
+        run: |
+          mkdir dist
+          docker run --rm \
+            -v "$PWD/packaging/aur:/recipe:ro" \
+            -v "$PWD/linux:/linux:ro" \
+            -v "$PWD/dist:/dist" \
+            archlinux:base-devel bash -ec '
+              useradd --create-home builder
+              cd /home/builder
+              archive=(/linux/nousb-v*-x86_64-linux.tar.gz)
+              name=${archive[0]##*/}
+              version=${name#nousb-v}
+              version=${version%-x86_64-linux.tar.gz}
+              checksum=$(sha256sum "${archive[0]}" | cut -d " " -f 1)
+              sed -e "s/@VERSION@/$version/g" -e "s/@SHA256@/$checksum/g" /recipe/PKGBUILD.in > PKGBUILD
+              cp "${archive[0]}" .
+              chown builder:builder PKGBUILD "$name"
+              runuser -u builder -- makepkg --nodeps --noconfirm --clean
+              runuser -u builder -- makepkg --printsrcinfo > .SRCINFO
+              tar -czf "/dist/nousb-v$version-aur.tar.gz" PKGBUILD .SRCINFO
+              cp ./*.pkg.tar.zst /dist/
+              pacman -U --noconfirm ./*.pkg.tar.zst
+              nousb --json doctor | grep -q "\"real_boot_adapters\":\"disabled\""
+            '
+      - uses: actions/attest-build-provenance@v2
+        if: github.ref_type == 'tag'
+        with:
+          subject-path: dist/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-arch
+          path: dist/*
+          if-no-files-found: error
+
+  nix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+      - run: nix build --no-write-lock-file
+      - run: ./result/bin/nousb --json doctor | grep -q '"real_boot_adapters":"disabled"'
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: [build, distro-smoke, arch, nix]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -61,13 +159,26 @@ jobs:
           merge-multiple: true
           path: dist
       - name: Checksums
-        run: cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
+        run: |
+          cd dist
+          sha256sum -- * > "$RUNNER_TEMP/SHA256SUMS"
+          mv "$RUNNER_TEMP/SHA256SUMS" SHA256SUMS
+          sha256sum -c SHA256SUMS
       - name: Draft release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/* \
-            --repo "$GITHUB_REPOSITORY" \
-            --draft \
-            --title "NoUSB OS Switcher $GITHUB_REF_NAME" \
-            --notes "Unsigned build with SLSA provenance attestations and SHA256SUMS. See docs/RELEASE.md. Default features only; no real boot changes are enabled."
+          cat > "$RUNNER_TEMP/release-notes.md" <<EOF
+          This release contains the NoUSB CLI and TUI for x86-64 systems. It includes distinct CLI exit codes and installer profile provenance.
+
+          - Debian and Ubuntu use the .deb package.
+          - Fedora uses the .rpm package. Other glibc-based distributions can use the portable Linux tarball.
+          - Arch Linux can install the .pkg.tar.zst package. The AUR recipe archive contains the PKGBUILD and .SRCINFO.
+          - Nix users can install from the flake at github:jebarson-caleb/RevX/$GITHUB_REF_NAME.
+          - Windows can run nousb.exe directly. The ZIP also includes the licenses and documentation.
+
+          Builds use the default safety configuration. Verify release assets using SHA256SUMS and GitHub build-provenance attestations. Authenticode and maintainer package signatures are pending.
+          EOF
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --draft --title "NoUSB OS Switcher $GITHUB_REF_NAME" \
+            --notes-file "$RUNNER_TEMP/release-notes.md"

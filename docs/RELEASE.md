@@ -7,25 +7,23 @@ NoUSB OS Switcher plans and verifies changes to boot paths, so every release bin
 A tag is cut only when all of these pass on the tagged commit:
 
 - `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` on Ubuntu and Windows (the `ci` workflow).
-- Default features only. Release builds never enable `real-windows-boot`, `real-linux-boot`, `real-macos-boot`, `destructive-tests`, or `technician-mode`. The release workflow asserts this by building with `--locked` and no feature flags.
+- Release binaries use `--locked --no-default-features`. They exclude `real-windows-boot`, `real-linux-boot`, `real-macos-boot`, `destructive-tests`, and `technician-mode`.
 - `docs/VM_ONE_SHOT.md` evidence is current for any change that touches the planner, the executor gate, or a boot backend model.
 
-## Build and Provenance (automated today)
+## Build and provenance
 
-`.github/workflows/release.yml` runs on `v*` tags and:
+Push a `release-v<version>` branch to build and test the release assets. After CI and the package checks pass on the same commit, push the matching `v<version>` tag. The tag must match the `nousb` version in `Cargo.toml`.
 
-1. Builds `nousb` with `cargo build --release --locked -p nousb` on `ubuntu-latest` and `windows-latest`.
-2. Packages each binary with `README.md`, `LICENSE-APACHE`, `LICENSE-MIT`, `CHANGELOG.md`, and `docs/SAFETY_MODEL.md`. The workspace is licensed `Apache-2.0 OR MIT`.
-3. Writes `SHA256SUMS` over all archives.
-4. Creates GitHub build-provenance attestations (SLSA v1 via `actions/attest-build-provenance`) for every archive. Verify with `gh attestation verify <archive> --repo jebarson-caleb/RevX`.
-5. Publishes a draft GitHub release, which a maintainer reviews before publishing.
+The workflow builds the x86-64 CLI and TUI on Ubuntu 22.04 and Windows. The Ubuntu runner supplies a glibc 2.35 baseline, and the Debian package records the glibc version required by the actual binary. CI installs the packages on Debian 12, Ubuntu 22.04, Fedora 44, and Arch Linux, builds the Nix flake, and runs `nousb --json doctor` to check that real boot adapters are disabled.
+
+The tagged run attests each binary and package, verifies `SHA256SUMS`, and opens a GitHub draft after the package checks pass. See the [packaging guide](../packaging/README.md) for the artifact names and install commands. A maintainer reviews the draft before publication.
 
 ## Signing (requires maintainer credentials; not yet automated)
 
 | Artifact | Mechanism | Key custody |
 | --- | --- | --- |
 | Windows `nousb.exe` and future MSI | Authenticode via Azure Trusted Signing (or an EV certificate in an HSM) with RFC 3161 timestamping | Cloud HSM; never a file in the repository or CI secrets |
-| Linux tarballs | `SHA256SUMS` signed with minisign (`SHA256SUMS.minisig`); public key committed to `packaging/` and published on the release page | Offline maintainer key |
+| Linux packages and tarballs | `SHA256SUMS` signed with minisign (`SHA256SUMS.minisig`), with the public key committed to `packaging/` and published on the release page | Offline maintainer key |
 | Future deb/rpm repositories | Repository metadata signed with a dedicated OpenPGP subkey | Offline primary, subkey on a hardware token |
 | Desktop app updater | Tauri updater signature | Separate key, never reused for binaries |
 
