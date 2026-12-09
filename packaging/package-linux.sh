@@ -33,7 +33,7 @@ Section: utils
 Priority: optional
 Architecture: amd64
 Maintainer: NoUSB OS Switcher contributors <163570250+jebarson-caleb@users.noreply.github.com>
-Depends: libc6 (>= $glibc_version), libgcc-s1, ca-certificates
+Depends: libc6 (>= $glibc_version), libgcc-s1, ca-certificates, util-linux
 Homepage: https://github.com/jebarson-caleb/RevX
 Description: Safe-first CLI and TUI for planning OS installer staging
  Verify and stage official installers and preview boot plans.

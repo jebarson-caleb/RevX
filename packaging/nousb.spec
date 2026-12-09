@@ -7,6 +7,7 @@ URL:            https://github.com/jebarson-caleb/RevX
 Source0:        %{name}-v%{version}-x86_64-linux.tar.gz
 BuildArch:      x86_64
 Requires:       ca-certificates
+Requires:       /usr/bin/findmnt
 
 %description
 Verify and stage official installers and preview boot plans.

@@ -92,6 +92,7 @@ jobs:
           docker run --rm -v "$PWD/dist:/dist:ro" "$DISTRO_IMAGE" sh -ec "
             $INSTALL_PACKAGE
             nousb --json doctor | grep -q '\"real_boot_adapters\":\"disabled\"'
+            nousb --json boot plan windows-11 | grep -q '\"execution_enabled\":false'
           "
 
   arch:
@@ -131,6 +132,7 @@ jobs:
               cp ./*.pkg.tar.zst /dist/
               pacman -U --noconfirm ./*.pkg.tar.zst
               nousb --json doctor | grep -q "\"real_boot_adapters\":\"disabled\""
+              nousb --json boot plan windows-11 | grep -q "\"execution_enabled\":false"
             '
       - uses: actions/attest-build-provenance@v2
         if: github.ref_type == 'tag'
@@ -149,6 +151,7 @@ jobs:
       - uses: cachix/install-nix-action@v31
       - run: nix build --no-write-lock-file
       - run: ./result/bin/nousb --json doctor | grep -q '"real_boot_adapters":"disabled"'
+      - run: ./result/bin/nousb --json boot plan windows-11 | grep -q '"execution_enabled":false'
 
   assemble:
     if: github.ref_type == 'tag'

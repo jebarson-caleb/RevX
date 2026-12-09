@@ -14,12 +14,19 @@
         version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
         src = pkgs.lib.cleanSource ./.;
         cargoLock.lockFile = ./Cargo.lock;
+        nativeBuildInputs = [ pkgs.makeWrapper ];
+        nativeCheckInputs = [ pkgs.util-linux ];
         cargoBuildFlags = [ "-p" "nousb" "--no-default-features" ];
         cargoTestFlags = [ "--workspace" ];
 
         postInstall = ''
           install -Dm644 -t "$out/share/doc/nousb" README.md CHANGELOG.md docs/SAFETY_MODEL.md
           install -Dm644 -t "$out/share/licenses/nousb" LICENSE-APACHE LICENSE-MIT
+        '';
+
+        postFixup = ''
+          wrapProgram "$out/bin/nousb" \
+            --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.util-linux pkgs.coreutils ]}
         '';
 
         meta = {
