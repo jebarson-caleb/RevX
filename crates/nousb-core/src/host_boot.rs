@@ -1817,7 +1817,14 @@ pub struct SystemCommandRunner;
 
 impl CommandRunner for SystemCommandRunner {
     fn run(&mut self, program: &str, args: &[&str]) -> Result<CommandOutput, NoUsbError> {
-        let output = std::process::Command::new(program)
+        let mut command = std::process::Command::new(program);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        let output = command
             .args(args)
             .stdin(std::process::Stdio::null())
             .output()

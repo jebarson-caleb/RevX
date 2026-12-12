@@ -1,24 +1,26 @@
 # Release and Signing Plan
 
-NoUSB OS Switcher plans and verifies changes to boot paths, so every release binary must be attributable and verifiable before anyone runs it. This plan covers the CLI/TUI (`nousb`). The Tauri desktop app follows the same rules once its command bridge ships.
+The CLI/TUI and Tauri desktop app ship in the same release archives and follow the same build and provenance rules.
 
 ## Release Gates
 
 A tag is cut only when all of these pass on the tagged commit:
 
 - `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` on Ubuntu and Windows (the `ci` workflow).
-- Default features only. Release builds never enable `real-windows-boot`, `real-linux-boot`, `real-macos-boot`, `destructive-tests`, or `technician-mode`. The release workflow asserts this by building with `--locked` and no feature flags.
+- Standard archives use default features. Separately named `boot-enabled` archives explicitly enable the corresponding Windows or Linux one-shot CLI feature and the desktop's `real-boot` feature. The workflow checks the packaged CLI's feature status and confirms Windows Setup remains preview-only.
 - `docs/VM_ONE_SHOT.md` evidence is current for any change that touches the planner, the executor gate, or a boot backend model.
 
 ## Build and Provenance (automated today)
 
 `.github/workflows/release.yml` runs on `v*` tags and:
 
-1. Builds `nousb` with `cargo build --release --locked -p nousb` on `ubuntu-latest` and `windows-latest`.
-2. Packages each binary with `README.md`, `LICENSE-APACHE`, `LICENSE-MIT`, `CHANGELOG.md`, and `docs/SAFETY_MODEL.md`. The workspace is licensed `Apache-2.0 OR MIT`.
+1. Builds the CLI and portable Tauri desktop in both editions on `ubuntu-latest` and `windows-latest` with locked dependencies.
+2. Packages both executables with the README, licenses, changelog, safety model, and physical testing guide. The workspace is licensed `Apache-2.0 OR MIT`.
 3. Writes `SHA256SUMS` over all archives.
 4. Creates GitHub build-provenance attestations (SLSA v1 via `actions/attest-build-provenance`) for every archive. Verify with `gh attestation verify <archive> --repo jebarson-caleb/RevX`.
 5. Publishes a draft GitHub release, which a maintainer reviews before publishing.
+
+The portable desktop requires WebView2 on Windows or WebKitGTK 4.1 on Linux. The archives target x86-64 PCs. See [Physical Testing](PHYSICAL_TESTING.md) for host and installer requirements.
 
 ## Signing (requires maintainer credentials; not yet automated)
 

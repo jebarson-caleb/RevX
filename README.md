@@ -4,7 +4,7 @@ Boot an official OS installer once, without a USB stick, and always fall back to
 
 NoUSB downloads a pinned official installer image, verifies its exact size, SHA-256, and vendor signature, and plans every change before making it. On a Windows or Linux UEFI PC it can then select that installer for **exactly one boot**, using the firmware's own one-shot mechanism (UEFI `BootNext` / Windows `bcdedit bootsequence`). Your default boot entry and boot order are never changed, so the next reboot returns to your current OS.
 
-> **Status: pre-release, physical testing.** Default and release builds are non-destructive: they inspect, verify, plan, and simulate, but cannot change boot settings. Real one-shot boot needs an explicit `real-windows-boot` / `real-linux-boot` build, an elevated shell, and a typed confirmation phrase. Read [docs/PHYSICAL_TESTING.md](docs/PHYSICAL_TESTING.md) before trying it, and keep a backup.
+> **Status: pre-release, physical testing.** Default builds and standard release archives support inspection, verification, planning, and simulation. Use a release archive labeled `boot-enabled` or explicitly build the real boot backend to arm a one-time installer boot. Elevation, a passing preflight, and a typed confirmation phrase are required. See [Physical Testing](docs/PHYSICAL_TESTING.md).
 
 ## What works today
 
@@ -87,7 +87,7 @@ Open `apps/desktop/preview.html` in a browser for a dependency-free dashboard pr
 
 ## Safety Status
 
-Default and release builds are a planning and audit tool. Real boot changes exist only in opt-in builds with these features:
+Real boot changes use these opt-in build features, also used by the `boot-enabled` release archives:
 
 - `real-windows-boot`
 - `real-linux-boot`

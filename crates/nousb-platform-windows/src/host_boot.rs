@@ -85,7 +85,7 @@ pub fn parse_windows_host_facts(stdout: &str, staging_root: &Path) -> HostBootFa
 /// Firmware type from `kernel32!GetFirmwareType` (1 = BIOS, 2 = UEFI); independent of the
 /// registry and of PowerShell.
 #[cfg(target_os = "windows")]
-fn native_firmware_mode() -> FirmwareMode {
+pub(super) fn native_firmware_mode() -> FirmwareMode {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetFirmwareType(firmware_type: *mut u32) -> i32;
@@ -134,18 +134,16 @@ Write-Output "shell_bitlocker=$((New-Object -ComObject Shell.Application).NameSp
 #[cfg(target_os = "windows")]
 pub fn windows_host_boot_facts(staging_root: &Path) -> Result<HostBootFacts, NoUsbError> {
     let root = validate_staging_root(staging_root)?;
-    let output = std::process::Command::new("powershell.exe")
-        .args([
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            FACTS_SCRIPT,
-        ])
+    let output = super::powershell_probe(FACTS_SCRIPT)
         .env("NOUSB_STAGING_ROOT", &root)
-        .stdin(std::process::Stdio::null())
         .output()
         .map_err(|error| NoUsbError::Io(format!("cannot query host facts: {error}")))?;
+    if !output.status.success() {
+        return Err(NoUsbError::Io(format!(
+            "cannot query Windows host facts: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
     let mut facts =
         parse_windows_host_facts(&String::from_utf8_lossy(&output.stdout), Path::new(&root));
     if facts.firmware == FirmwareMode::Unknown {

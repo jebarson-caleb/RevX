@@ -90,10 +90,11 @@ What this does not prove: firmware other than OVMF, NTFS staging, BitLocker or L
 - On BitLocker systems, have the recovery key ready. NoUSB does not modify Windows Boot Manager, but firmware changes can still trigger a recovery prompt on some machines.
 - Keep the project, or at least its `.nousb/` folder, outside OneDrive, Dropbox, or similar sync folders.
 - Have at least ISO size + 1 GiB free on the staging volume, and about 64 MiB free on the ESP.
+- If you intend to erase or replace the current OS disk, stage the ISO on a separate unencrypted disk. In one Ubuntu 26.04.1 Desktop VM test, the installer reached the desktop with `toram` but still could not get exclusive access to the disk containing the staged ISO.
 
 ## Build a real-boot binary
 
-Release and default builds cannot change boot settings. Physical testing needs an explicit opt-in build:
+Use the release archive labeled `boot-enabled` for your host OS, or build the opt-in backend locally:
 
 ```sh
 # Windows (in an elevated terminal later)
@@ -104,7 +105,11 @@ cargo build --release -p nousb --features real-linux-boot
 
 `nousb doctor` reports `real boot adapters: compiled in` for these builds.
 
-Desktop app: run `pnpm tauri build --features real-boot` in `apps/desktop`. Start the app elevated to arm. Its "Boot once" view downloads and verifies the pinned image (typed phrase `DOWNLOAD <profile>`), accepts an ISO you already have or your own Linux live ISO, and shows the same plan, blockers, and typed phrases as the CLI.
+Open `nousb-desktop` from the boot-enabled archive, or run `pnpm tauri build --features real-boot` in `apps/desktop`. Start the app elevated to arm. In **Boot once**, download an official image or click **Choose ISO**. Selecting the custom Linux target opens the file picker. Review the preflight, type the confirmation shown by the app, click **Arm one-shot boot**, then restart after arming succeeds.
+
+The Linux v0.1.1 desktop test mounted the separate staging disk before launching the app with administrator rights. The mount makes the ISO accessible through the selected staging path. Administrator rights let RevX update the EFI System Partition and the one-time firmware selector with `efibootmgr`. The app arms the next boot and reports the result. Restart through the OS when arming succeeds. To keep the current OS, exit the installer, restart, and use **Clean up** in RevX after returning. To replace the OS, select the destination disk in the installer. The VM test confirmed a fresh Nobara 44 desktop boot from the replacement disk with installer media and staging detached.
+
+The packaged Windows desktop stores state under `%LOCALAPPDATA%\NoUSB\.nousb`. If a previous build left a transaction in a different folder, set `NOUSB_PROJECT_DIR` to the parent of that `.nousb` directory before starting the app to access it. Use the same project directory for preview, arm, and cleanup. On Linux the desktop defaults to its working directory.
 
 ## Test procedure
 

@@ -124,6 +124,7 @@ export interface HostBootState {
 export const CLEANUP_PHRASE = "CLEAN UP NOUSB BOOT";
 
 export const bridge = {
+  pickIso: () => invoke<string | null>("pick_iso"),
   hostBootPlan: (profile: string, source: BootSource = {}) =>
     call<HostBootPlan>("host_boot_plan", { profile, ...source }),
   imageStatus: (profile: string) => call<ImageStatus>("image_status", { profile }),

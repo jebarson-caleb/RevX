@@ -1,5 +1,4 @@
-// Hide the console window in release builds on Windows.
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 //! Tauri command bridge. In the default build every command is read-only or simulation-only:
 //! nothing can change boot configuration, partitions, encryption, or firmware. The opt-in
@@ -7,6 +6,7 @@
 //! Commands return the same JSON the CLI prints with `--json`, so the UI and CLI never diverge.
 
 use std::path::PathBuf;
+use tauri_plugin_dialog::DialogExt;
 
 use nousb_core::{
     assess_delivery, assess_recovery, built_in_profiles, list_saved_execution_reports,
@@ -20,10 +20,14 @@ type CommandResult = Result<String, String>;
 
 /// The project directory whose `.nousb/` holds journals, reports, and VM evidence.
 fn project_dir() -> Result<PathBuf, String> {
-    match std::env::var_os("NOUSB_PROJECT_DIR") {
-        Some(dir) => Ok(PathBuf::from(dir)),
-        None => std::env::current_dir().map_err(|error| error.to_string()),
+    if let Some(dir) = std::env::var_os("NOUSB_PROJECT_DIR") {
+        return Ok(PathBuf::from(dir));
     }
+    #[cfg(all(windows, not(debug_assertions)))]
+    if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
+        return Ok(PathBuf::from(dir).join("NoUSB"));
+    }
+    std::env::current_dir().map_err(|error| error.to_string())
 }
 
 fn error_text(error: NoUsbError) -> String {
@@ -253,6 +257,29 @@ fn given(value: Option<String>) -> Option<String> {
         .filter(|text| !text.is_empty())
 }
 
+#[tauri::command]
+async fn pick_iso(window: tauri::Window) -> Result<Option<String>, String> {
+    let picker = window
+        .dialog()
+        .file()
+        .set_parent(&window)
+        .set_title("Choose an installer ISO")
+        .add_filter("ISO images", &["iso"]);
+    tauri::async_runtime::spawn_blocking(move || {
+        picker
+            .blocking_pick_file()
+            .map(|file| {
+                let path = file.into_path().map_err(|error| error.to_string())?;
+                path.into_os_string()
+                    .into_string()
+                    .map_err(|_| "The selected ISO path contains unsupported characters.".into())
+            })
+            .transpose()
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 fn build_host_boot_plan(
     profile: &str,
     staging_root: Option<String>,
@@ -260,7 +287,7 @@ fn build_host_boot_plan(
     sha256: Option<String>,
 ) -> Result<nousb_core::HostBootPlan, String> {
     let dir = project_dir()?;
-    let iso = given(iso).map(PathBuf::from);
+    let iso = iso.filter(|path| !path.is_empty()).map(PathBuf::from);
     let sha256 = given(sha256);
     let root = given(staging_root)
         .map(PathBuf::from)
@@ -404,6 +431,7 @@ async fn host_boot_cleanup(confirmation: String) -> CommandResult {
 
 fn main() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             inventory,
             catalog,
@@ -416,6 +444,7 @@ fn main() {
             vm_evidence,
             image_status,
             image_download,
+            pick_iso,
             host_boot_plan,
             host_boot_status,
             host_boot_arm,

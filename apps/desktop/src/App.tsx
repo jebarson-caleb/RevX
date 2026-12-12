@@ -42,19 +42,35 @@ const commands = [
 
 /** Loads one bridge call, keeping the error so the view can say why it shows preview text. */
 function useBridge<T>(load: () => Promise<T>, deps: unknown[] = []) {
-  const [data, setData] = useState<T | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const refresh = useCallback(() => {
-    load()
-      .then((value) => {
-        setData(value);
-        setError(null);
+  // A response belongs to the inputs and refresh that started it.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const request = useCallback(load, deps);
+  const [revision, setRevision] = useState(0);
+  const [result, setResult] = useState<{
+    request: () => Promise<T>;
+    revision: number;
+    data: T | null;
+    error: string | null;
+  } | null>(null);
+  const refresh = useCallback(() => setRevision((value) => value + 1), []);
+  useEffect(() => {
+    let active = true;
+    request()
+      .then((data) => {
+        if (active) setResult({ request, revision, data, error: null });
       })
-      .catch((reason: unknown) => setError(String(reason instanceof Error ? reason.message : reason)));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, deps);
-  useEffect(refresh, [refresh]);
-  return { data, error, refresh };
+      .catch((reason: unknown) => {
+        if (active) setResult({ request, revision, data: null, error: String(reason) });
+      });
+    return () => { active = false; };
+  }, [request, revision]);
+  const current = result?.request === request ? result : null;
+  return {
+    data: current?.data ?? null,
+    error: current?.error ?? null,
+    loading: current?.revision !== revision,
+    refresh,
+  };
 }
 
 function App() {
@@ -230,62 +246,102 @@ function ImagePanel({ profile, onChanged }: { profile: string; onChanged: () => 
 function BootOnce() {
   const [profile, setProfile] = useState("ubuntu-24.04-desktop");
   const [stagingRoot, setStagingRoot] = useState("");
-  const [iso, setIso] = useState("");
+  const [isos, setIsos] = useState<Record<string, string>>({});
+  const [picking, setPicking] = useState(false);
+  const [busy, setBusy] = useState(false);
   const [sha256, setSha256] = useState("");
   const [phrase, setPhrase] = useState("");
   const [message, setMessage] = useState<string | null>(null);
   const custom = profile === CUSTOM_PROFILE;
   const windows = profile === WINDOWS_PROFILE;
-  const typed = useDebounced(`${stagingRoot.trim()}\n${iso.trim()}\n${custom ? sha256.trim() : ""}`);
-  const [root, isoPath, digest] = typed.split("\n");
-  const source: BootSource = { stagingRoot: root || undefined, iso: isoPath || undefined, sha256: digest || undefined };
-  const plan = useBridge<HostBootPlan>(() => bridge.hostBootPlan(profile, source), [profile, typed]);
+  const iso = isos[profile] || "";
+  const root = useDebounced(stagingRoot.trim());
+  const digest = useDebounced(custom ? sha256.trim() : "");
+  const source: BootSource = { stagingRoot: root || undefined, iso: iso || undefined, sha256: custom ? digest || undefined : undefined };
+  const plan = useBridge<HostBootPlan>(() => bridge.hostBootPlan(profile, source), [profile, root, iso, custom, digest]);
+  async function pickIso(target: string) {
+    setPicking(true);
+    setMessage(null);
+    try {
+      const path = await bridge.pickIso();
+      if (path !== null) {
+        setIsos((previous) => ({ ...previous, [target]: path }));
+        if (target === CUSTOM_PROFILE && path !== isos[target]) setSha256("");
+        setPhrase("");
+      }
+    } catch (reason) {
+      setMessage(String(reason));
+    } finally {
+      setPicking(false);
+    }
+  }
   const status = useBridge<HostBootState | null>(bridge.hostBootStatus);
   const run = (action: Promise<HostBootState>, done: string) => {
+    setBusy(true);
     setMessage("Working... copying and hashing a multi-gigabyte image takes several minutes.");
     action
       .then((state) => {
         setMessage(`${done} (${state.phase})`);
         setPhrase("");
+      })
+      .catch((reason: unknown) => setMessage(String(reason)))
+      .finally(() => {
         status.refresh();
         plan.refresh();
-      })
-      .catch((reason: unknown) => setMessage(String(reason)));
+        setBusy(false);
+      });
   };
-  const data = plan.data;
+  const sourceSettled = root === stagingRoot.trim() && (!custom || digest === sha256.trim());
+  const data = sourceSettled && !plan.loading ? plan.data : null;
   const pending = status.data && ["preparing", "armed", "failed"].includes(status.data.phase);
   const armable = data?.target_kind === "linux_live";
   return (
     <section>
       <SectionHead
         title="Boot Once Into an Installer"
-        detail={message ?? plan.error ?? "One firmware boot into a live installer; every later boot returns to this OS."}
-        risk={data ? (data.blockers.length === 0 ? "ready" : `${data.blockers.length} blocker(s)`) : undefined}
+        detail={message ?? status.error ?? plan.error ?? (data ? "Restart after arming to boot the installer once." : "Checking boot readiness…")}
+        risk={pending ? "Transaction pending" : data && !status.loading && !status.error
+          ? (data.blockers.length === 0 && data.execution_enabled ? "Ready" : `${data.blockers.length} blocker(s)`)
+          : undefined}
       />
-      <ProfilePicker value={profile} onChange={setProfile} extra={[CUSTOM_PROFILE]} />
-      {!custom && !windows && <ImagePanel profile={profile} onChanged={plan.refresh} />}
+      <ProfilePicker value={profile} disabled={picking || busy} onChange={(target) => {
+        setProfile(target);
+        setPhrase("");
+        setMessage(null);
+        if (isLive() && target === CUSTOM_PROFILE && !isos[target]) void pickIso(target);
+      }} extra={[CUSTOM_PROFILE]} />
+      {!custom && !windows && <ImagePanel key={profile} profile={profile} onChanged={plan.refresh} />}
       <p>
-        <label>
-          {custom
-            ? "Linux live ISO on this PC (required)"
-            : windows
-              ? "Windows ISO on this PC (you download it from Microsoft)"
-              : "Use an ISO you already have instead (optional)"}{" "}
-          <input size={48} value={iso} placeholder={custom || windows ? "full path to the .iso" : "default: the downloaded copy"} onChange={(event) => setIso(event.target.value)} />
-        </label>
+        <button className="copy" disabled={!isLive() || picking || busy} onClick={() => void pickIso(profile)}>
+          {picking ? "Choosing…" : "Choose ISO…"}
+        </button>{" "}
+        <span>{iso || (custom || windows ? "Select an ISO from this PC" : "Using the downloaded image")}</span>{" "}
+        {iso && (
+          <button className="copy" disabled={picking || busy} onClick={() => {
+            setIsos((previous) => ({ ...previous, [profile]: "" }));
+            if (custom) setSha256("");
+            setPhrase("");
+          }}>Clear selection</button>
+        )}
       </p>
       {custom && (
         <p>
           <label>
             Expected SHA-256 from the vendor (recommended){" "}
-            <input size={48} value={sha256} placeholder="64 hex digits" onChange={(event) => setSha256(event.target.value)} />
+            <input size={48} value={sha256} disabled={busy} placeholder="64 hex digits" onChange={(event) => {
+              setSha256(event.target.value);
+              setPhrase("");
+            }} />
           </label>
         </p>
       )}
       <p>
         <label>
           Staging volume root{" "}
-          <input value={stagingRoot} placeholder="default: system volume" onChange={(event) => setStagingRoot(event.target.value)} />
+          <input value={stagingRoot} disabled={busy} placeholder="default: system volume" onChange={(event) => {
+            setStagingRoot(event.target.value);
+            setPhrase("");
+          }} />
         </label>
       </p>
       {status.data && (
@@ -327,31 +383,29 @@ function BootOnce() {
           )}
           <h3>If anything goes wrong</h3>
           <ul>{data.recovery.map((line) => <li key={line}>{line}</li>)}</ul>
-          {(pending || armable) && (
-            <p>
-              <label>
-                Type <code>{pending ? CLEANUP_PHRASE : data.confirmation_phrase}</code> to confirm{" "}
-                <input value={phrase} onChange={(event) => setPhrase(event.target.value)} />
-              </label>
-            </p>
-          )}
-          {pending ? (
-            <button className="copy" disabled={!isLive() || phrase !== CLEANUP_PHRASE} onClick={() => run(bridge.hostBootCleanup(phrase), "Cleanup finished")}>
-              Clean up
-            </button>
-          ) : armable ? (
-            <button
-              className="copy"
-              disabled={!isLive() || !data.execution_enabled || data.blockers.length > 0 || phrase !== data.confirmation_phrase}
-              onClick={() => run(bridge.hostBootArm(profile, phrase, source), "Armed: restart to boot the installer once")}
-            >
-              Arm one-shot boot
-            </button>
-          ) : (
-            <p className="muted">This target is plan-only. Nothing can be armed for it.</p>
-          )}
+          {!armable && <p className="muted">This target is plan-only.</p>}
         </>
       )}
+      {(pending || (armable && data?.execution_enabled && data.blockers.length === 0)) && (
+        <p>
+          <label>
+            Type <code>{pending ? CLEANUP_PHRASE : data?.confirmation_phrase}</code> to confirm{" "}
+            <input value={phrase} disabled={busy} onChange={(event) => setPhrase(event.target.value)} />
+          </label>
+        </p>
+      )}
+      {pending ? (
+        <button className="copy" disabled={!isLive() || busy || status.loading || phrase !== CLEANUP_PHRASE}
+          onClick={() => run(bridge.hostBootCleanup(phrase), "Cleanup finished")}>
+          Clean up
+        </button>
+      ) : armable && data ? (
+        <button className="copy"
+          disabled={!isLive() || busy || picking || status.loading || !!status.error || !data.execution_enabled || data.blockers.length > 0 || phrase !== data.confirmation_phrase}
+          onClick={() => run(bridge.hostBootArm(profile, phrase, source), "Armed. Restart to boot the installer once.")}>
+          Arm one-shot boot
+        </button>
+      ) : null}
     </section>
   );
 }
@@ -533,12 +587,17 @@ const previewProfiles: Profile[] = [
   { id: "windows-11", name: "Windows 11", vendor: "Microsoft", version: "11", supported_staging_strategies: ["windows_mounted_iso_setup"], signing_key: null },
 ];
 
-function ProfilePicker({ value, onChange, extra = [] }: { value: string; onChange: (value: string) => void; extra?: string[] }) {
+function ProfilePicker({ value, onChange, extra = [], disabled = false }: {
+  value: string;
+  onChange: (value: string) => void;
+  extra?: string[];
+  disabled?: boolean;
+}) {
   return (
     <p>
       <label>
         Profile{" "}
-        <select value={value} onChange={(event) => onChange(event.target.value)}>
+        <select value={value} disabled={disabled} onChange={(event) => onChange(event.target.value)}>
           {previewProfiles.map((profile) => (
             <option key={profile.id} value={profile.id}>{profile.id}</option>
           ))}

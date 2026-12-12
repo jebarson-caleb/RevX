@@ -10,6 +10,8 @@ use std::fs::{self, File, OpenOptions};
 #[cfg(target_os = "windows")]
 use std::io::{self, Write};
 #[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
+#[cfg(target_os = "windows")]
 use std::path::Path;
 use std::path::PathBuf;
 #[cfg(target_os = "windows")]
@@ -25,6 +27,23 @@ mod secure_boot;
 pub use secure_boot::*;
 
 pub struct WindowsSafeAdapter;
+
+#[cfg(target_os = "windows")]
+fn powershell_probe(script: &str) -> Command {
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    let mut command = Command::new("powershell.exe");
+    command
+        .creation_flags(CREATE_NO_WINDOW)
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            script,
+        ])
+        .stdin(Stdio::null());
+    command
+}
 
 impl PlatformAdapter for WindowsSafeAdapter {
     fn inspect(&self) -> Result<SystemInventory, NoUsbError> {
@@ -69,16 +88,8 @@ if ($parts) {
     Write-Output "recovery_partition=$(if ($recovery) { 1 } else { 0 })"
 }
 "#;
-    let output = match Command::new("powershell.exe")
-        .args([
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            script,
-        ])
-        .output()
-    {
+    inventory.firmware = host_boot::native_firmware_mode();
+    let output = match powershell_probe(script).output() {
         Ok(output) if output.status.success() => output,
         _ => {
             inventory.warnings.push(

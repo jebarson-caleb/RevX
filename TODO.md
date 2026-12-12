@@ -4,7 +4,14 @@ Use `START_HERE.md` first, then this file as the detailed project queue when sta
 
 ## Current Usable Version
 
-The repository now contains a safe, non-destructive scaffold for NoUSB OS Switcher.
+The standard build supports inspection, planning, and rehearsal. The v0.1.1 Linux boot-enabled build completed a real Ubuntu 26.04.1 → Nobara 44 switch in a disposable x86-64 UEFI VM. The packaged desktop armed the boot with typed confirmation, the Nobara installer replaced the virtual Ubuntu disk, and Nobara started from that disk with the staging disk detached.
+
+### Real-boot desktop follow-ups
+
+- [ ] Guide users through selecting and mounting a separate unencrypted staging disk when they intend to replace the OS. The VM needed a manual mount because the desktop accepts a mount point and does not mount volumes itself. An installer may keep its source disk busy even when the boot plan requested a RAM copy.
+- [ ] Add a Linux desktop elevation flow and dependency checks with actionable messages for WebKitGTK and `efibootmgr`. The VM used terminal commands to launch the GUI with administrator rights because firmware and EFI System Partition changes require those rights.
+- [ ] Add an explicitly confirmed **Restart** action after arming, and a **Clean up** prompt when returning to the original OS. The desktop can arm and clean up today. The VM used a separate restart command because the app has no restart control, and the installer handles OS replacement.
+- [ ] Implement and verify a Windows 11 WinPE boot path and a NixOS-specific live boot recipe. The Windows 11 and both NixOS Ventoy ISOs were blocked in v0.1.1 preflight.
 
 Working pieces:
 
@@ -46,7 +53,7 @@ Working pieces:
 - Diagnostic bundle export under `.nousb/diagnostics` with secret-like log redaction.
 - SQLite-backed operation journal with plain-log fallback.
 - Recovery pack generator.
-- Tauri/React desktop source scaffold.
+- Tauri/React desktop with a native ISO picker and typed real-boot controls in boot-enabled builds.
 - Standalone dashboard preview at `apps/desktop/preview.html` covering catalog, planner, fake scenarios, reports, diagnostics, and copyable CLI commands.
 - Dashboard data export via `nousb dashboard export` plus portable preview fixture at `apps/desktop/preview-data.json`.
 - Typed no-USB delivery assessment for host-staged RAM boot, GRUB loopback, Windows Setup/WinPE, UEFI HTTP Boot, and Dell BIOSConnect comparison.

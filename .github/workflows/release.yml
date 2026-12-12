@@ -18,31 +18,74 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-linux
             binary: nousb
+            desktop: nousb-desktop
+            boot-feature: real-linux-boot
             archive: tar.gz
           - os: windows-latest
             target: x86_64-windows
             binary: nousb.exe
+            desktop: nousb-desktop.exe
+            boot-feature: real-windows-boot
             archive: zip
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      # Default features only: release builds never enable real boot or destructive features.
-      - run: cargo build --release --locked -p nousb
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev
+      - working-directory: apps/desktop
+        run: npx --yes pnpm@10.18.3 install --frozen-lockfile
+      - working-directory: apps/desktop
+        run: npx --yes pnpm@10.18.3 run typecheck
       - run: cargo test --workspace --locked
-      - name: Package
+      - run: cargo test --locked -p nousb --features ${{ matrix.boot-feature }}
+      - name: Build and package safe and boot-enabled editions
         shell: bash
         run: |
-          name="nousb-${GITHUB_REF_NAME}-${{ matrix.target }}"
-          mkdir -p "dist/$name"
-          cp "target/release/${{ matrix.binary }}" README.md LICENSE-APACHE LICENSE-MIT CHANGELOG.md docs/SAFETY_MODEL.md "dist/$name/"
-          cd dist
-          if [ "${{ matrix.archive }}" = "zip" ]; then
-            7z a "$name.zip" "$name" >/dev/null
-          else
-            tar -czf "$name.tar.gz" "$name"
-          fi
-          rm -rf "$name"
+          for edition in safe boot-enabled; do
+            cli_flags=()
+            desktop_flags=()
+            adapters=disabled
+            suffix=
+            if [ "$edition" = boot-enabled ]; then
+              cli_flags=(--features "${{ matrix.boot-feature }}")
+              desktop_flags=(--features real-boot)
+              adapters=compiled-in
+              suffix=-boot-enabled
+            fi
+            cargo build --release --locked --no-default-features -p nousb "${cli_flags[@]}"
+            cli="target/release/${{ matrix.binary }}"
+            "$cli" --json doctor > "$RUNNER_TEMP/nousb-doctor.json"
+            "$cli" --json boot plan windows-11 > "$RUNNER_TEMP/nousb-windows-plan.json"
+            python - "$adapters" "$RUNNER_TEMP" <<'PY'
+          import json
+          import pathlib
+          import sys
+
+          adapters, temp = sys.argv[1:]
+          root = pathlib.Path(temp)
+          doctor = json.loads((root / "nousb-doctor.json").read_text())
+          assert doctor["real_boot_adapters"] == adapters, doctor
+          windows_plan = json.loads((root / "nousb-windows-plan.json").read_text())
+          assert windows_plan["execution_enabled"] is False, windows_plan
+          PY
+            (cd apps/desktop && npx --yes pnpm@10.18.3 tauri build --no-bundle "${desktop_flags[@]}" -- --locked)
+            name="nousb-${GITHUB_REF_NAME}-${{ matrix.target }}$suffix"
+            mkdir -p "dist/$name"
+            cp "$cli" "apps/desktop/src-tauri/target/release/${{ matrix.desktop }}" \
+              README.md LICENSE-APACHE LICENSE-MIT CHANGELOG.md docs/SAFETY_MODEL.md docs/PHYSICAL_TESTING.md "dist/$name/"
+            if [ "${{ matrix.archive }}" = "zip" ]; then
+              (cd dist && 7z a "$name.zip" "$name" >/dev/null)
+            else
+              tar -C dist -czf "dist/$name.tar.gz" "$name"
+            fi
+            rm -rf "dist/$name"
+          done
       - uses: actions/attest-build-provenance@v2
         with:
           subject-path: dist/*
@@ -66,8 +109,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            exit 0
+          fi
           gh release create "$GITHUB_REF_NAME" dist/* \
             --repo "$GITHUB_REPOSITORY" \
             --draft \
             --title "NoUSB OS Switcher $GITHUB_REF_NAME" \
-            --notes "Unsigned build with SLSA provenance attestations and SHA256SUMS. See docs/RELEASE.md. Default features only; no real boot changes are enabled."
+            --notes "Includes the CLI and portable desktop app for Windows and Linux. Archives ending in -boot-enabled can arm a one-time Linux installer boot on compatible UEFI hosts after preflight, elevation, and typed confirmation. Other archives are the safe edition. Windows Setup is preview-only. Physical firmware and staging-volume compatibility still require testing. Unsigned artifacts include provenance attestations and SHA256SUMS."
