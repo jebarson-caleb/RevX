@@ -36,6 +36,12 @@ cargo run -p nousb -- vm rehearse linux-grub-reboot ubuntu-24.04-desktop
 
 Reports are stored under `.nousb/vm-rehearsals/`. Every report states `real_vm_executed=false` and `host_boot_changes=false`. Passing the state-machine matrix is necessary but is not evidence that firmware, Secure Boot, an installer, or a particular computer will boot.
 
+## v0.1.3 Ubuntu staging regression
+
+In an 8 GiB QEMU/KVM guest with OVMF, Ubuntu 24.04.4 Desktop reached its installer through RevX's one-shot entry with the ISO staged on the guest OS disk. An incomplete arming phrase was rejected before any staging or firmware writes. After the installer started, a VM reset returned to the original OS and cleanup restored the firmware entry listing to its baseline. The guest never entered the disk-erasure workflow.
+
+At 12 GiB, previews retained the partial-wipe warning with `toram` enabled. The stronger confirmation remained required when a mounted Btrfs filesystem or loop backing file shared the staging disk. The [PR verification](https://github.com/jebarson-caleb/RevX/pull/36) covers the additional launcher, desktop, and Windows CI checks.
+
 ## Real disposable-VM evidence on the current Windows host
 
 Hyper-V is installed, but the current non-elevated identity cannot query or create Hyper-V VMs. NoUSB therefore assembles QEMU 10.1.5 and OVMF from Alpine v3.23's signed repositories under `.nousb/tools/qemu-alpine-root` and runs it through the already-enabled `docker-desktop` WSL2 distribution. Nothing is installed into Windows system directories.

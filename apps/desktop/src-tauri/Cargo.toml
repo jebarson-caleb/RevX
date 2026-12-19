@@ -1,6 +1,6 @@
 [package]
 name = "nousb-desktop"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 license = "Apache-2.0 OR MIT"
 description = "Tauri command bridge exposing NoUSB's read-only and simulated workflows to the desktop UI"

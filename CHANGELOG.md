@@ -4,6 +4,19 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-19
+
+### Fixed
+
+- The Linux no-install launcher uses Python 3 for release metadata and gives prerequisite guidance before launching. GitHub prerelease archives still require a matching SHA-256 digest. (#33)
+- Ubuntu-family one-shot plans warn that erasing the staging disk can partially wipe the system before failing. Arming requires an explicit keep-disk acknowledgment when RevX cannot verify separate staging, even when the plan enables `toram`. (#34)
+- Portable desktop windows display the RevX icon, keep the system awake while running, and explain mistyped confirmation phrases without weakening the exact-match gates. (#35)
+- The PowerShell launcher recognizes x64 hosts in Windows PowerShell 5.1. (#32)
+
+### Verified
+
+- Disposable Ubuntu UEFI VMs verified the staging safeguards, installer startup, one-shot fallback, and cleanup. A Nobara live VM exercised the Linux no-install launcher without `jq`.
+
 ## [0.1.2] - 2026-12-14
 
 ### Added
