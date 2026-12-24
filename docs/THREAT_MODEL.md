@@ -21,6 +21,7 @@ NoUSB assumes boot configuration is high-value system state. The product must no
 | Disposable-VM runtime | Signed Alpine packages, verified by `apk` with the WSL distribution's keys | `bootstrap-runtime` manifest (package versions and key digests) |
 | Guest-side ISO transport in rehearsals | Isolated QEMU user network to a host-local HTTP source; plain HTTP | Size/digest pinning only; guest HTTPS remains an open gate |
 | Saved operation reports | Written by NoUSB under `.nousb/` | Strict schema parse before resume or rollback |
+| Generated initramfs overlays (`EFI/NoUSB/nixos-mount.cpio`, `EFI/NoUSB/casper-detach.cpio`) | Deterministically built in `nousb-core` from audited static templates; **unsigned** SVR4 `070701` cpio archives (UEFI Secure Boot still verifies shim, GRUB, and the kernel, while initramfs overlays are not individually PE-signed) | Size/content unit tests, staged only under `EFI/NoUSB/` without overwriting existing files, and deleted by `nousb boot cleanup` |
 | Host inventory | Read-only, non-elevated queries | Unknowns stay explicit; nothing is inferred from missing data |
 
 ## Out Of Scope

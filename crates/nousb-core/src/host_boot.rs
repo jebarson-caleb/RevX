@@ -41,6 +41,50 @@ const ISO_LOADERS: [(&str, &str, bool); 3] = [
 const NIXOS_LOADERS: [(&str, &str, bool); 1] = [("/EFI/BOOT/BOOTX64.EFI", "BOOTX64.EFI", true)];
 const NIXOS_GRUB_CONFIG: &str = "EFI/BOOT/grub.cfg";
 const NIXOS_INITRD_OVERLAY: &str = "EFI/NoUSB/nixos-mount.cpio";
+const CASPER_INITRD_OVERLAY: &str = "EFI/NoUSB/casper-detach.cpio";
+
+/// Replacement for Ubuntu `casper-bottom/05mountpoints` used only when `toram` is planned.
+/// Upstream `casper 1.498` moves `/dev/shm` over `/cdrom` without detaching the ISO loop device
+/// or unmounting `/isodevice`, and dropped moving `/isodevice` to `/root/isodevice`, so `klibc`
+/// `run-init` hides `/isodevice` and leaves the staging disk busy.
+const CASPER_05MOUNTPOINTS_SCRIPT: &str = "\
+#!/bin/sh
+PREREQ=\"\"
+DESCRIPTION=\"Moving mount points...\"
+prereqs() { echo \"$PREREQ\"; }
+case $1 in prereqs) prereqs; exit 0 ;; esac
+. /scripts/casper-functions
+log_begin_msg \"$DESCRIPTION\"
+mkdir -p /root/cdrom
+mount -n -o move /cdrom /root/cdrom
+mkdir -p /root/media
+ln -s /cdrom /root/media/cdrom
+if [ \"${TORAM}\" = \"Yes\" ] && [ -z \"${PERSISTENT}\" ] && grep -q ' /root/cdrom tmpfs ' /proc/mounts; then
+    for ldev in /sys/block/loop*; do
+        [ -r \"$ldev/loop/backing_file\" ] || continue
+        bf=\"$(cat \"$ldev/loop/backing_file\" 2>/dev/null || true)\"
+        case \"$bf\" in
+            /isodevice/*)
+                echo \"NOUSB-DETACH: detaching /dev/${ldev##*/} ($bf)\"
+                losetup -d \"/dev/${ldev##*/}\" 2>&1 || true
+                ;;
+        esac
+    done
+    if grep -q ' /isodevice ' /proc/mounts; then
+        echo \"NOUSB-DETACH: unmounting /isodevice\"
+        if ! umount /isodevice 2>&1; then
+            echo \"NOUSB-DETACH: umount failed, moving /isodevice to /root/isodevice\"
+            mkdir -p /root/isodevice
+            mount -n -o move /isodevice /root/isodevice 2>&1 || true
+        fi
+    else
+        echo \"NOUSB-DETACH: /isodevice already absent\"
+    fi
+else
+    echo \"NOUSB-DETACH: skipped (TORAM=${TORAM:-unset} PERSISTENT=${PERSISTENT:-unset})\"
+fi
+log_end_msg
+";
 
 /// Official GRUB configurations to derive the live-boot recipe from, in order.
 const ISO_GRUB_CONFIGS: [&str; 3] = [
@@ -928,6 +972,7 @@ fn plan_from_source(
         ram_copy,
     );
     let write_disk_info = recipe.family == LiveBootFamily::Casper;
+    let casper_detach = recipe.family == LiveBootFamily::Casper && ram_copy;
 
     let mut files = vec![
         PlannedFile {
@@ -968,6 +1013,14 @@ fn plan_from_source(
                 size_bytes: None,
             }),
         );
+    }
+    if casper_detach {
+        files.push(PlannedFile {
+            location: "esp".into(),
+            relative_path: CASPER_INITRD_OVERLAY.into(),
+            source: "generated unsigned Casper toram staging-detach initramfs hook".into(),
+            size_bytes: Some(casper_detach_overlay().len() as u64),
+        });
     }
     if write_disk_info {
         // Ubuntu's image GRUB finds its configuration by searching for /.disk/info and then
@@ -1259,6 +1312,8 @@ pub fn render_grub_config(
         .join(" ");
     if recipe.family == LiveBootFamily::NixOs {
         initrds.push_str(&format!(" ($root)/{NIXOS_INITRD_OVERLAY}"));
+    } else if recipe.family == LiveBootFamily::Casper && ram_copy {
+        initrds.push_str(&format!(" ($root)/{CASPER_INITRD_OVERLAY}"));
     }
     let title = title.replace('"', "'");
     format!(
@@ -1722,6 +1777,18 @@ fn run_arm_steps(
         ));
         generated.push(("boot/grub/grub.cfg".into(), plan.grub_config.clone()));
     }
+    if plan.recipe.family == LiveBootFamily::Casper && plan.ram_copy {
+        state.esp_files.push(CASPER_INITRD_OVERLAY.into());
+        save_state(
+            base_dir,
+            state,
+            "writing the Casper toram staging-detach initramfs hook",
+        )?;
+        write_create_new(
+            &mount.path.join(relative_native(CASPER_INITRD_OVERLAY)),
+            &casper_detach_overlay(),
+        )?;
+    }
     if plan.recipe.family == LiveBootFamily::NixOs {
         let boot_dir = mount.path.join("EFI/BOOT");
         if !boot_dir.exists() {
@@ -1978,26 +2045,10 @@ fn collect_windows_files(
     Ok(())
 }
 
-/// Linux unpacks the second initrd archive over the vendor's initramfs. Override only the
-/// optical mount; the ISO's own fstab still defines the root and Nix store mounts.
-fn nixos_mount_overlay(iso_path: &str) -> Vec<u8> {
-    let config = format!(
-        "[Unit]\nRequiresMountsFor=/run/nousb-media\n\n[Mount]\n\
-         What=/run/nousb-media{iso_path}\nType=iso9660\nOptions=loop,ro\n"
-    );
-    let directory = "etc/systemd/system.control";
-    let drop_in = format!("{directory}/sysroot-iso.mount.d");
-    let configuration = format!("{drop_in}/nousb.conf");
+/// Builds an uncompressed SVR4 `newc` (`070701`) cpio archive for appending to an initrd.
+fn build_cpio_newc(entries: &[(&str, usize, &[u8])]) -> Vec<u8> {
     let mut bytes = Vec::new();
-    for (index, (name, mode, data)) in [
-        (directory, 0o040755, &[][..]),
-        (&drop_in, 0o040755, &[][..]),
-        (&configuration, 0o100644, config.as_bytes()),
-        ("TRAILER!!!", 0, &[][..]),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    for (index, &(name, mode, data)) in entries.iter().enumerate() {
         let fields = [
             index + 1,
             mode,
@@ -2023,6 +2074,39 @@ fn nixos_mount_overlay(iso_path: &str) -> Vec<u8> {
         bytes.resize((bytes.len() + 3) & !3, 0);
     }
     bytes
+}
+
+/// Linux unpacks the second initrd archive over the vendor's initramfs. Override only the
+/// optical mount; the ISO's own fstab still defines the root and Nix store mounts.
+fn nixos_mount_overlay(iso_path: &str) -> Vec<u8> {
+    let config = format!(
+        "[Unit]\nRequiresMountsFor=/run/nousb-media\n\n[Mount]\n\
+         What=/run/nousb-media{iso_path}\nType=iso9660\nOptions=loop,ro\n"
+    );
+    let directory = "etc/systemd/system.control";
+    let drop_in = format!("{directory}/sysroot-iso.mount.d");
+    let configuration = format!("{drop_in}/nousb.conf");
+    build_cpio_newc(&[
+        (directory, 0o040755, &[]),
+        (&drop_in, 0o040755, &[]),
+        (&configuration, 0o100644, config.as_bytes()),
+        ("TRAILER!!!", 0, &[]),
+    ])
+}
+
+/// Appended initramfs overlay overriding `scripts/casper-bottom/05mountpoints` so Casper with
+/// `toram` releases the staging ISO loop device and `/isodevice` before `run-init`.
+fn casper_detach_overlay() -> Vec<u8> {
+    build_cpio_newc(&[
+        ("scripts", 0o040755, &[]),
+        ("scripts/casper-bottom", 0o040755, &[]),
+        (
+            "scripts/casper-bottom/05mountpoints",
+            0o100755,
+            CASPER_05MOUNTPOINTS_SCRIPT.as_bytes(),
+        ),
+        ("TRAILER!!!", 0, &[]),
+    ])
 }
 
 /// Removes everything the transaction created. Idempotent: missing items are skipped.
@@ -2883,6 +2967,167 @@ mod tests {
         assert!(recipe
             .kernel_args
             .contains(&"root=live:CDLABEL=Fedora-WS-Live-44-1-7".to_string()));
+    }
+
+    fn parse_cpio_newc(bytes: &[u8]) -> Vec<(String, usize, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut offset = 0;
+        while offset < bytes.len() {
+            assert_eq!(&bytes[offset..offset + 6], b"070701");
+            let field = |slot: usize| {
+                let start = offset + 6 + slot * 8;
+                let text = std::str::from_utf8(&bytes[start..start + 8]).unwrap();
+                usize::from_str_radix(text, 16).unwrap()
+            };
+            let mode = field(1);
+            let data_len = field(6);
+            let name_len = field(11);
+            let name_start = offset + 110;
+            let name_bytes = &bytes[name_start..name_start + name_len];
+            assert_eq!(name_bytes.last().copied(), Some(0));
+            let name = std::str::from_utf8(&name_bytes[..name_len - 1])
+                .unwrap()
+                .to_string();
+            let data_start = (name_start + name_len + 3) & !3;
+            let data = bytes[data_start..data_start + data_len].to_vec();
+            offset = (data_start + data_len + 3) & !3;
+            out.push((name, mode, data));
+            if out
+                .last()
+                .is_some_and(|(entry, _, _)| entry == "TRAILER!!!")
+            {
+                break;
+            }
+        }
+        assert_eq!(offset, bytes.len());
+        out
+    }
+
+    #[test]
+    fn casper_detach_overlay_is_valid_newc_and_guarded() {
+        let entries = parse_cpio_newc(&casper_detach_overlay());
+        let summary: Vec<(&str, usize)> = entries
+            .iter()
+            .map(|(name, mode, _)| (name.as_str(), *mode))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("scripts", 0o040755),
+                ("scripts/casper-bottom", 0o040755),
+                ("scripts/casper-bottom/05mountpoints", 0o100755),
+                ("TRAILER!!!", 0),
+            ]
+        );
+        let script = std::str::from_utf8(&entries[2].2).unwrap();
+        for needle in [
+            "#!/bin/sh",
+            "mount -n -o move /cdrom /root/cdrom",
+            "ln -s /cdrom /root/media/cdrom",
+            "\"${TORAM}\" = \"Yes\"",
+            "-z \"${PERSISTENT}\"",
+            "grep -q ' /root/cdrom tmpfs ' /proc/mounts",
+            "/isodevice/*",
+            "losetup -d",
+            "umount /isodevice",
+            "mount -n -o move /isodevice /root/isodevice",
+        ] {
+            assert!(script.contains(needle), "missing {needle} in script");
+        }
+
+        let nix_entries = parse_cpio_newc(&nixos_mount_overlay("/NoUSB/t/n.iso"));
+        assert_eq!(nix_entries.len(), 4);
+        assert_eq!(
+            nix_entries[2].0,
+            "etc/systemd/system.control/sysroot-iso.mount.d/nousb.conf"
+        );
+        assert_eq!(nix_entries[2].1, 0o100644);
+        assert_eq!(nix_entries[3].0, "TRAILER!!!");
+    }
+
+    #[test]
+    fn casper_ram_copy_adds_rolls_back_and_cleans_up_detach_overlay() {
+        let dir = scratch("casper-detach");
+        let iso = dir.join("ubuntu.iso");
+        write_live_iso(&iso, UBUNTU_CFG);
+        let mut host = facts(&dir);
+        host.memory_total_mb = Some(16 * 1024);
+        let plan = plan_host_one_shot_custom(&iso, None, &host, "fake-host-boot", true).unwrap();
+        assert!(plan.ram_copy);
+        assert!(plan.grub_config.contains(&format!(
+            "initrd (loop)/casper/initrd ($root)/{CASPER_INITRD_OVERLAY}"
+        )));
+        let planned = plan
+            .files
+            .iter()
+            .find(|file| file.relative_path == CASPER_INITRD_OVERLAY)
+            .unwrap();
+        assert_eq!(planned.location, "esp");
+        assert!(planned.source.contains("unsigned"));
+        assert_eq!(
+            planned.size_bytes,
+            Some(casper_detach_overlay().len() as u64)
+        );
+        assert!(plan
+            .confirmation_phrase
+            .ends_with("AND KEEP THE STAGING DISK"));
+
+        let esp = dir.join("esp");
+        fs::create_dir_all(esp.join("EFI")).unwrap();
+        let mut backend = FakeHostBootBackend::new(host.clone(), esp.clone());
+        let state =
+            arm_host_one_shot(&dir, &plan, &mut backend, &plan.confirmation_phrase).unwrap();
+        assert!(state.esp_files.contains(&CASPER_INITRD_OVERLAY.to_string()));
+        let overlay_path = esp.join(relative_native(CASPER_INITRD_OVERLAY));
+        assert_eq!(fs::read(&overlay_path).unwrap(), casper_detach_overlay());
+
+        let cleaned =
+            cleanup_host_one_shot(&dir, &mut backend, CLEANUP_CONFIRMATION_PHRASE).unwrap();
+        assert_eq!(cleaned.phase, HostBootPhase::CleanedUp);
+        assert!(!overlay_path.exists());
+        assert!(!esp.join("EFI").join("NoUSB").exists());
+
+        backend.fail_on = Some("arm".into());
+        let error =
+            arm_host_one_shot(&dir, &plan, &mut backend, &plan.confirmation_phrase).unwrap_err();
+        assert!(error.to_string().contains("rolled back"), "{error}");
+        assert!(!overlay_path.exists());
+        assert!(!esp.join("EFI").join("NoUSB").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn casper_without_ram_copy_and_dracut_skip_detach_overlay() {
+        let dir = scratch("skip-detach");
+        let casper_iso = dir.join("ubuntu.iso");
+        write_live_iso(&casper_iso, UBUNTU_CFG);
+        let mut low_mem = facts(&dir);
+        low_mem.memory_total_mb = Some(2048);
+        let casper_plan =
+            plan_host_one_shot_custom(&casper_iso, None, &low_mem, "fake-host-boot", true).unwrap();
+        assert!(!casper_plan.ram_copy);
+        assert!(!casper_plan.grub_config.contains(CASPER_INITRD_OVERLAY));
+        assert!(!casper_plan
+            .files
+            .iter()
+            .any(|file| file.relative_path == CASPER_INITRD_OVERLAY));
+        let esp = dir.join("esp");
+        fs::create_dir_all(esp.join("EFI")).unwrap();
+        let mut backend = FakeHostBootBackend::new(low_mem, esp.clone());
+        arm_host_one_shot(
+            &dir,
+            &casper_plan,
+            &mut backend,
+            &casper_plan.confirmation_phrase,
+        )
+        .unwrap();
+        assert!(!esp.join(relative_native(CASPER_INITRD_OVERLAY)).exists());
+
+        let fedora = derive_live_boot_recipe(FEDORA_CFG, "/EFI/BOOT/grub.cfg").unwrap();
+        let dracut_cfg = render_grub_config("Fedora", &fedora, "/a.iso", "/m", true);
+        assert!(dracut_cfg.contains("rd.live.ram=1"));
+        assert!(!dracut_cfg.contains(CASPER_INITRD_OVERLAY));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
