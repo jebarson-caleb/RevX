@@ -210,6 +210,9 @@ pub fn derive_live_boot_recipe(
         // Media checks re-read the whole ISO and are meaningless for a loopback image.
         .filter(|arg| arg != "rd.live.check" && arg != "integrity-check")
         .filter(|arg| !(nixos && arg == "${isoboot}"))
+        // Casper derivatives such as Linux Mint write `iso-scan/filename=${iso_path}`;
+        // `render_grub_config` always inserts its own concrete `iso-scan/filename=`.
+        .filter(|arg| nixos || arg != "iso-scan/filename=${iso_path}")
         .collect();
     if let Some(arg) = kernel_args.iter().find(|arg| {
         !arg.chars()
@@ -2907,6 +2910,26 @@ mod tests {
         let overlay = String::from_utf8(nixos_mount_overlay(iso)).unwrap();
         assert!(overlay.contains("etc/systemd/system.control/sysroot-iso.mount.d/nousb.conf"));
         assert!(overlay.contains(&format!("What=/run/nousb-media{iso}\nType=iso9660")));
+    }
+
+    #[test]
+    fn strips_iso_scan_variable_placeholder_for_casper_derivatives() {
+        let mint = "menuentry \"Start Linux Mint\" {\n\tlinux /casper/vmlinuz boot=casper iso-scan/filename=${iso_path} quiet splash --\n\tinitrd /casper/initrd.lz\n}\n";
+        let recipe = derive_live_boot_recipe(mint, "/boot/grub/grub.cfg").unwrap();
+        assert_eq!(recipe.family, LiveBootFamily::Casper);
+        assert!(!recipe
+            .kernel_args
+            .iter()
+            .any(|arg| arg.contains("${iso_path}")));
+        let rendered = render_grub_config(
+            "Custom",
+            &recipe,
+            "/NoUSB/t/m.iso",
+            "/NoUSB/t/m.marker",
+            true,
+        );
+        assert_eq!(rendered.matches("iso-scan/filename=").count(), 1);
+        assert!(rendered.contains("quiet splash -- iso-scan/filename=/NoUSB/t/m.iso toram"));
     }
 
     #[test]

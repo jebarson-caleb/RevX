@@ -46,7 +46,7 @@ $launcher = Invoke-RestMethod -Uri 'https://raw.githubusercontent.com/jebarson-c
 
 Have a backed-up x86-64 UEFI PC running Linux or Windows? Run the command for your current OS to open the latest boot-enabled RevX release. In **Boot once**, select your target OS and ISO, review the preflight, and follow the typed confirmations. [Physical testing guide](https://github.com/jebarson-caleb/RevX/blob/main/docs/PHYSICAL_TESTING.md)
 
-**Ubuntu Desktop erase-disk testing:** Stage the ISO on a separate, unencrypted physical disk and leave that disk intact in the installer. Even with `toram`, erasing the staging disk can fail after Ubuntu has already wiped boot or filesystem signatures and left the current OS unbootable. An 8 GiB machine boots Ubuntu 24.04.4 Desktop without `toram`.
+**Ubuntu / Casper erase-disk testing:** Stage the ISO on a separate, unencrypted physical disk and leave that disk intact in the installer. This applies to Ubuntu Desktop, Ubuntu Server, and Ubuntu-family custom ISOs: even when `toram` succeeds, erasing the staging disk can fail after Ubuntu has already wiped boot or filesystem signatures and left the current OS unbootable. An 8 GiB machine boots Ubuntu 24.04.4 Desktop without `toram`.
 
 **Linux (Bash)**
 

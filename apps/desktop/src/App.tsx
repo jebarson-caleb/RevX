@@ -390,6 +390,21 @@ function BootOnce() {
               <Row name="Target" value={data.profile_name} />
               <Row name="ISO" value={data.iso_path || "none"} />
               <Row name="ISO identity" value={data.iso_verification.replace("_", " ")} />
+              <Row name="Staging volume" value={data.staging_volume_root || "unknown"} />
+              <Row
+                name="RAM copy"
+                value={
+                  data.target_kind === "windows_setup"
+                    ? "n/a (Windows Setup)"
+                    : data.ram_copy
+                      ? data.recipe.family === "casper"
+                        ? "yes (toram)"
+                        : data.recipe.family === "nix_os"
+                          ? "yes (copytoram)"
+                          : "yes (rd.live.ram=1)"
+                      : "no (keeps reading ISO from disk)"
+                }
+              />
               <Row name="Real boot backend in this build" value={data.execution_enabled ? "yes" : "no (safe build)"} />
             </tbody>
           </table>
@@ -415,39 +430,54 @@ function BootOnce() {
           {!armable && <p className="muted">This target is plan-only.</p>}
         </>
       )}
-      {confirmationPhrase && (
-        <p>
-          <ConfirmationField expected={confirmationPhrase} action="to confirm"
-            value={phrase} disabled={busy} onChange={setPhrase} />
-        </p>
-      )}
       {pending ? (
         <>
-          <button className="copy" disabled={!isLive() || busy || status.loading || phrase !== CLEANUP_PHRASE}
-            onClick={() => run(bridge.hostBootCleanup(phrase), "Cleanup finished")}>
-            Clean up
-          </button>
           {restartPhrase && (
-            <p>
-              <ConfirmationField expected={restartPhrase} action="to restart the computer"
-                value={restartConfirmation} disabled={busy} onChange={setRestartConfirmation} />{" "}
-              <button className="copy" disabled={!isLive() || busy || status.loading || restartConfirmation !== restartPhrase}
-                onClick={() => {
-                  setBusy(true);
-                  bridge.hostBootRestart(restartConfirmation).catch((reason: unknown) => setMessage(String(reason)))
-                    .finally(() => setBusy(false));
-                }}>
-                Restart into installer
-              </button>
-            </p>
+            <>
+              <h3>Next step: restart into the installer</h3>
+              <p>
+                <ConfirmationField expected={restartPhrase} action="to restart the computer"
+                  value={restartConfirmation} disabled={busy} onChange={setRestartConfirmation} />{" "}
+                <button className="copy" disabled={!isLive() || busy || status.loading || restartConfirmation !== restartPhrase}
+                  onClick={() => {
+                    setBusy(true);
+                    bridge.hostBootRestart(restartConfirmation).catch((reason: unknown) => setMessage(String(reason)))
+                      .finally(() => setBusy(false));
+                  }}>
+                  Restart into installer
+                </button>
+              </p>
+            </>
           )}
+          <h3>{restartPhrase ? "Cancel or clean up after returning" : "Clean up pending transaction"}</h3>
+          <p className="muted">
+            {restartPhrase
+              ? "Skip Clean up before restarting. Use it only to cancel this armed boot now, or after rebooting back into your original OS."
+              : "Remove the recorded NoUSB boot entry and staged files."}
+          </p>
+          <p>
+            <ConfirmationField expected={CLEANUP_PHRASE} action="to confirm"
+              value={phrase} disabled={busy} onChange={setPhrase} />{" "}
+            <button className="copy" disabled={!isLive() || busy || status.loading || phrase !== CLEANUP_PHRASE}
+              onClick={() => run(bridge.hostBootCleanup(phrase), "Cleanup finished")}>
+              Clean up
+            </button>
+          </p>
         </>
       ) : armable && data ? (
-        <button className="copy"
-          disabled={!isLive() || busy || picking || status.loading || !!status.error || !data.execution_enabled || data.blockers.length > 0 || phrase !== data.confirmation_phrase}
-          onClick={() => run(bridge.hostBootArm(profile, phrase, source), "Armed. Restart to boot the installer once.")}>
-          Arm one-shot boot
-        </button>
+        <>
+          {confirmationPhrase && (
+            <p>
+              <ConfirmationField expected={confirmationPhrase} action="to confirm"
+                value={phrase} disabled={busy} onChange={setPhrase} />
+            </p>
+          )}
+          <button className="copy"
+            disabled={!isLive() || busy || picking || status.loading || !!status.error || !data.execution_enabled || data.blockers.length > 0 || phrase !== data.confirmation_phrase}
+            onClick={() => run(bridge.hostBootArm(profile, phrase, source), "Armed. Restart to boot the installer once.")}>
+            Arm one-shot boot
+          </button>
+        </>
       ) : null}
     </section>
   );
