@@ -3,10 +3,27 @@
 // Outside Tauri (a plain browser opening the Vite build) the bridge reports itself offline and
 // the UI falls back to the static preview fixture.
 
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 
 export const isLive = (): boolean =>
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+export interface ProgressEvent {
+  phase: string;
+  label: string;
+  done: number | null;
+  total: number | null;
+  step: number | null;
+  total_steps: number | null;
+}
+
+function progressChannel(onProgress?: (event: ProgressEvent) => void): Channel<ProgressEvent> {
+  const channel = new Channel<ProgressEvent>();
+  if (onProgress) {
+    channel.onmessage = onProgress;
+  }
+  return channel;
+}
 
 async function call<T>(command: string, args?: Record<string, unknown>): Promise<T> {
   if (!isLive()) {
@@ -14,6 +31,22 @@ async function call<T>(command: string, args?: Record<string, unknown>): Promise
   }
   const json = await invoke<string>(command, args);
   return JSON.parse(json) as T;
+}
+
+function callWithProgress<T>(
+  command: string,
+  args: Record<string, unknown>,
+  onProgress?: (event: ProgressEvent) => void,
+): Promise<T> {
+  if (!isLive()) {
+    return Promise.reject(
+      new Error("Not running inside the NoUSB desktop shell; showing preview data."),
+    );
+  }
+  return call<T>(command, {
+    ...args,
+    onProgress: progressChannel(onProgress),
+  });
 }
 
 export interface Profile {
@@ -128,13 +161,20 @@ export const bridge = {
   hostBootPlan: (profile: string, source: BootSource = {}) =>
     call<HostBootPlan>("host_boot_plan", { profile, ...source }),
   imageStatus: (profile: string) => call<ImageStatus>("image_status", { profile }),
-  imageDownload: (profile: string, confirmation: string) =>
-    call<Record<string, unknown>>("image_download", { profile, confirmation }),
+  imageDownload: (
+    profile: string,
+    confirmation: string,
+    onProgress?: (event: ProgressEvent) => void,
+  ) => callWithProgress<Record<string, unknown>>("image_download", { profile, confirmation }, onProgress),
   hostBootStatus: () => call<HostBootState | null>("host_boot_status"),
-  hostBootArm: (profile: string, confirmation: string, source: BootSource = {}) =>
-    call<HostBootState>("host_boot_arm", { profile, confirmation, ...source }),
-  hostBootCleanup: (confirmation: string) =>
-    call<HostBootState>("host_boot_cleanup", { confirmation }),
+  hostBootArm: (
+    profile: string,
+    confirmation: string,
+    source: BootSource = {},
+    onProgress?: (event: ProgressEvent) => void,
+  ) => callWithProgress<HostBootState>("host_boot_arm", { profile, confirmation, ...source }, onProgress),
+  hostBootCleanup: (confirmation: string, onProgress?: (event: ProgressEvent) => void) =>
+    callWithProgress<HostBootState>("host_boot_cleanup", { confirmation }, onProgress),
   hostBootRestart: (confirmation: string) =>
     call<null>("host_boot_restart", { confirmation }),
   inventory: () => call<Inventory>("inventory"),

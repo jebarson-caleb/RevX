@@ -391,14 +391,21 @@ async fn image_status(profile: String) -> CommandResult {
 /// Downloads (or resumes) the pinned official image and verifies size and SHA-256. Writes only
 /// under `.nousb/artifacts`; needs the same typed phrase as the TUI.
 #[tauri::command]
-async fn image_download(profile: String, confirmation: String) -> CommandResult {
+async fn image_download(
+    profile: String,
+    confirmation: String,
+    on_progress: tauri::ipc::Channel<nousb_core::ProgressEvent>,
+) -> CommandResult {
     blocking(move || {
         let expected = format!("DOWNLOAD {profile}");
         if confirmation != expected {
             return Err(format!("typed confirmation must be exactly \"{expected}\""));
         }
         let dir = project_dir()?;
-        let download = nousb_core::download_artifact(&dir, &profile).map_err(error_text)?;
+        let download = nousb_core::download_artifact_with_progress(&dir, &profile, &mut |event| {
+            let _ = on_progress.send(event);
+        })
+        .map_err(error_text)?;
         write_journal_entry(
             &dir,
             &format!(
@@ -471,6 +478,7 @@ async fn host_boot_arm(
     iso: Option<String>,
     sha256: Option<String>,
     confirmation: String,
+    on_progress: tauri::ipc::Channel<nousb_core::ProgressEvent>,
 ) -> CommandResult {
     blocking(move || {
         let dir = project_dir()?;
@@ -483,6 +491,10 @@ async fn host_boot_arm(
             {
                 return Err("Clean up the previous transaction first".into());
             }
+            let _ = on_progress.send(nousb_core::ProgressEvent::phase(
+                "staging",
+                "Preparing single-disk Windows Setup media…",
+            ));
             return nousb_platform_linux::single::prepare(&plan, &confirmation);
         }
         let mut backend = real_backend()?;
@@ -496,6 +508,10 @@ async fn host_boot_arm(
             {
                 return Err("Clean up the previous transaction first".into());
             }
+            let _ = on_progress.send(nousb_core::ProgressEvent::phase(
+                "staging",
+                "Preparing blank VM staging disk…",
+            ));
             let boot_phrase = nousb_platform_linux::vm_stage::prepare(&plan, phrase)?;
             let mounted = nousb_core::plan_host_boot(
                 &dir,
@@ -511,9 +527,21 @@ async fn host_boot_arm(
         } else {
             (plan, phrase)
         };
-        let state = nousb_core::arm_host_one_shot(&dir, &plan, backend.as_mut(), phrase)
-            .map_err(error_text)?;
+        let state = nousb_core::arm_host_one_shot_with_progress(
+            &dir,
+            &plan,
+            backend.as_mut(),
+            phrase,
+            &mut |event| {
+                let _ = on_progress.send(event);
+            },
+        )
+        .map_err(error_text)?;
         if restart.is_some() {
+            let _ = on_progress.send(nousb_core::ProgressEvent::phase(
+                "restarting",
+                "Verifying firmware selection and restarting…",
+            ));
             restart_armed(&state, backend.as_mut())
                 .map_err(|err| format!("Boot armed but restart failed. {err}"))?;
         }
@@ -523,13 +551,23 @@ async fn host_boot_arm(
 }
 
 #[tauri::command]
-async fn host_boot_cleanup(confirmation: String) -> CommandResult {
+async fn host_boot_cleanup(
+    confirmation: String,
+    on_progress: tauri::ipc::Channel<nousb_core::ProgressEvent>,
+) -> CommandResult {
     blocking(move || {
         let dir = project_dir()?;
         let mut backend = real_backend()?;
-        nousb_core::cleanup_host_one_shot(&dir, backend.as_mut(), &confirmation)
-            .map(|state| state.to_json())
-            .map_err(error_text)
+        nousb_core::cleanup_host_one_shot_with_progress(
+            &dir,
+            backend.as_mut(),
+            &confirmation,
+            &mut |event| {
+                let _ = on_progress.send(event);
+            },
+        )
+        .map(|state| state.to_json())
+        .map_err(error_text)
     })
     .await
 }

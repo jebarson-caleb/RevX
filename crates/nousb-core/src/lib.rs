@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 mod boot_hints;
 mod host_boot;
 mod journal;
+mod progress;
 mod provenance;
 mod qemu;
 mod recovery;
@@ -23,7 +24,8 @@ pub use boot_hints::{
     EfiLoadOption, EFI_GLOBAL_VARIABLE_GUID,
 };
 pub use host_boot::{
-    arm_confirmation_phrase, arm_host_one_shot, cleanup_host_one_shot, derive_live_boot_recipe,
+    arm_confirmation_phrase, arm_host_one_shot, arm_host_one_shot_with_progress,
+    cleanup_host_one_shot, cleanup_host_one_shot_with_progress, derive_live_boot_recipe,
     host_boot_dir, host_boot_state_path, inspect_windows_iso, load_host_boot_state, plan_host_boot,
     plan_host_one_shot, plan_host_one_shot_custom, plan_windows_setup_target, render_grub_config,
     BootTargetKind, CommandOutput, CommandRunner, EspMount, FakeHostBootBackend, HostBootBackend,
@@ -36,6 +38,7 @@ pub use journal::{
     journal_database_path, journal_execution_report, migrate_saved_reports, open_journal,
     record_execution_report, write_journal_entry, JournalMigration,
 };
+pub use progress::{ProgressEvent, ProgressSink};
 pub use provenance::{
     checksum_document_lists, fetch_https_bytes, pinned_signing_key, verify_cleartext_signature,
     verify_detached_signature, verify_profile_signature, ChecksumSignatureFormat, PinnedSigningKey,
@@ -2055,6 +2058,14 @@ pub fn download_artifact(
     base_dir: &Path,
     profile_id: &str,
 ) -> Result<ArtifactDownload, NoUsbError> {
+    download_artifact_with_progress(base_dir, profile_id, &mut |_| {})
+}
+
+pub fn download_artifact_with_progress(
+    base_dir: &Path,
+    profile_id: &str,
+    on_progress: ProgressSink<'_>,
+) -> Result<ArtifactDownload, NoUsbError> {
     let manifest = artifact_manifest(profile_id)?;
     let artifact_dir = base_dir
         .join(".nousb")
@@ -2063,7 +2074,8 @@ pub fn download_artifact(
     fs::create_dir_all(&artifact_dir)?;
     let final_path = artifact_dir.join(&manifest.filename);
     if final_path.exists() {
-        let actual = sha256_file(&final_path)?;
+        let label = format!("Verifying existing {} (SHA-256)", manifest.filename);
+        let actual = sha256_file_with_progress(&final_path, &label, None, on_progress)?;
         if actual == manifest.sha256 {
             return Ok(ArtifactDownload {
                 downloaded_bytes: manifest.size_bytes,
@@ -2094,9 +2106,24 @@ pub fn download_artifact(
     }
 
     if resumed_from_bytes == manifest.size_bytes {
-        return finalize_download(manifest, partial_path, final_path, resumed_from_bytes, 0);
+        return finalize_download(
+            manifest,
+            partial_path,
+            final_path,
+            resumed_from_bytes,
+            0,
+            on_progress,
+        );
     }
 
+    on_progress(ProgressEvent::bytes(
+        "downloading",
+        format!("Connecting for {}", manifest.filename),
+        resumed_from_bytes,
+        manifest.size_bytes,
+        Some(1),
+        Some(2),
+    ));
     let client = http_client()?;
     let mut request = client.get(&manifest.source_url);
     if resumed_from_bytes > 0 {
@@ -2138,7 +2165,51 @@ pub fn download_artifact(
             .truncate(true)
             .open(&partial_path)?
     };
-    let downloaded_bytes = io::copy(&mut response, &mut output)?;
+    let dl_label = format!("Downloading {}", manifest.filename);
+    let mut buffer = vec![0_u8; 256 * 1024];
+    let mut downloaded_bytes = 0_u64;
+    let mut throttle = progress::ProgressThrottle::default_interval();
+    if throttle.should_emit(resumed_from_bytes, Some(manifest.size_bytes), true) {
+        on_progress(ProgressEvent::bytes(
+            "downloading",
+            &dl_label,
+            resumed_from_bytes,
+            manifest.size_bytes,
+            Some(1),
+            Some(2),
+        ));
+    }
+    loop {
+        let read = match response.read(&mut buffer) {
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if read == 0 {
+            break;
+        }
+        output.write_all(&buffer[..read])?;
+        downloaded_bytes = downloaded_bytes.saturating_add(read as u64);
+        let done = resumed_from_bytes.saturating_add(downloaded_bytes);
+        if throttle.should_emit(done, Some(manifest.size_bytes), false) {
+            on_progress(ProgressEvent::bytes(
+                "downloading",
+                &dl_label,
+                done,
+                manifest.size_bytes,
+                Some(1),
+                Some(2),
+            ));
+        }
+    }
+    on_progress(ProgressEvent::bytes(
+        "syncing",
+        format!("Flushing {} to disk", manifest.filename),
+        resumed_from_bytes.saturating_add(downloaded_bytes),
+        manifest.size_bytes,
+        Some(1),
+        Some(2),
+    ));
     output.sync_all()?;
     finalize_download(
         manifest,
@@ -2146,6 +2217,7 @@ pub fn download_artifact(
         final_path,
         resumed_from_bytes,
         downloaded_bytes,
+        on_progress,
     )
 }
 
@@ -2540,15 +2612,71 @@ fn validate_https_response(response: &Response) -> Result<(), NoUsbError> {
 }
 
 pub fn sha256_file(path: &Path) -> Result<String, NoUsbError> {
+    sha256_file_with_progress(path, "Verifying SHA-256", None, &mut |_| {})
+}
+
+pub fn sha256_file_with_progress(
+    path: &Path,
+    label: &str,
+    step: Option<(u32, u32)>,
+    on_progress: ProgressSink<'_>,
+) -> Result<String, NoUsbError> {
+    let total = fs::metadata(path)?.len();
     let mut file = File::open(path)?;
     let mut digest = Sha256::new();
     let mut buffer = vec![0_u8; 1024 * 1024];
+    let mut done = 0_u64;
+    let mut emitted_final = false;
+    let mut throttle = progress::ProgressThrottle::default_interval();
+    let (step_idx, total_steps) = step
+        .map(|(s, t)| (Some(s), Some(t)))
+        .unwrap_or((None, None));
+    if throttle.should_emit(0, Some(total), true) {
+        emitted_final = total == 0;
+        on_progress(ProgressEvent::bytes(
+            "verifying",
+            label,
+            0,
+            total,
+            step_idx,
+            total_steps,
+        ));
+    }
     loop {
-        let read = file.read(&mut buffer)?;
+        let read = match file.read(&mut buffer) {
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        };
         if read == 0 {
             break;
         }
         digest.update(&buffer[..read]);
+        done = done.saturating_add(read as u64);
+        let reported = done.min(total);
+        if throttle.should_emit(reported, Some(total), false) {
+            if reported >= total {
+                emitted_final = true;
+            }
+            on_progress(ProgressEvent::bytes(
+                "verifying",
+                label,
+                reported,
+                total,
+                step_idx,
+                total_steps,
+            ));
+        }
+    }
+    if !emitted_final {
+        on_progress(ProgressEvent::bytes(
+            "verifying",
+            label,
+            total,
+            total,
+            step_idx,
+            total_steps,
+        ));
     }
     Ok(format!("{:x}", digest.finalize()))
 }
@@ -2799,6 +2927,7 @@ fn finalize_download(
     final_path: PathBuf,
     resumed_from_bytes: u64,
     downloaded_bytes: u64,
+    on_progress: ProgressSink<'_>,
 ) -> Result<ArtifactDownload, NoUsbError> {
     let actual_size = fs::metadata(&partial_path)?.len();
     if actual_size != manifest.size_bytes {
@@ -2807,7 +2936,9 @@ fn finalize_download(
             manifest.size_bytes
         )));
     }
-    let actual_sha256 = sha256_file(&partial_path)?;
+    let verify_label = format!("Verifying {} (SHA-256)", manifest.filename);
+    let actual_sha256 =
+        sha256_file_with_progress(&partial_path, &verify_label, Some((2, 2)), on_progress)?;
     if !actual_sha256.eq_ignore_ascii_case(&manifest.sha256) {
         return Err(NoUsbError::Verification(format!(
             "downloaded artifact has SHA-256 {actual_sha256}; expected {}. Partial data was retained",
@@ -2821,6 +2952,14 @@ fn finalize_download(
         )));
     }
     fs::rename(&partial_path, &final_path)?;
+    on_progress(ProgressEvent::bytes(
+        "done",
+        format!("Downloaded and verified {}", manifest.filename),
+        manifest.size_bytes,
+        manifest.size_bytes,
+        Some(2),
+        Some(2),
+    ));
     Ok(ArtifactDownload {
         manifest,
         path: final_path,
@@ -4084,12 +4223,72 @@ post_boot_instructions = "None"
             size_bytes: 3,
         };
 
-        let result =
-            finalize_download(manifest, partial_path.clone(), final_path.clone(), 1, 2).unwrap();
+        let mut events = Vec::new();
+        let result = finalize_download(
+            manifest,
+            partial_path.clone(),
+            final_path.clone(),
+            1,
+            2,
+            &mut |event| events.push(event),
+        )
+        .unwrap();
         assert!(result.verified);
         assert_eq!(result.resumed_from_bytes, 1);
         assert!(!partial_path.exists());
         assert_eq!(fs::read(&final_path).unwrap(), b"abc");
+        assert!(events
+            .iter()
+            .any(|e| e.phase == "verifying" && e.done == Some(3) && e.total == Some(3)));
+        assert_eq!(events.last().map(|e| e.phase.as_str()), Some("done"));
+
+        let _ = fs::remove_dir_all(base_dir);
+    }
+
+    #[test]
+    fn sha256_file_with_progress_handles_empty_and_large_without_duplicate_final() {
+        let base_dir = std::env::temp_dir().join(format!("nousb-sha-prog-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base_dir);
+        fs::create_dir_all(&base_dir).unwrap();
+
+        let empty_path = base_dir.join("empty.bin");
+        fs::write(&empty_path, []).unwrap();
+        let mut empty_events = Vec::new();
+        let empty_hash =
+            sha256_file_with_progress(&empty_path, "Empty", Some((1, 2)), &mut |event| {
+                empty_events.push(event);
+            })
+            .unwrap();
+        assert_eq!(empty_hash, sha256_file(&empty_path).unwrap());
+        assert_eq!(
+            empty_events.len(),
+            1,
+            "zero-byte file should emit (0, 0) once, got {empty_events:?}"
+        );
+        assert_eq!(empty_events[0].done, Some(0));
+        assert_eq!(empty_events[0].total, Some(0));
+
+        let big_path = base_dir.join("big.bin");
+        let bytes = vec![0x5a_u8; 2 * 1024 * 1024 + 37];
+        fs::write(&big_path, &bytes).unwrap();
+        let mut big_events = Vec::new();
+        let big_hash = sha256_file_with_progress(&big_path, "Big", None, &mut |event| {
+            big_events.push(event);
+        })
+        .unwrap();
+        assert_eq!(big_hash, sha256_file(&big_path).unwrap());
+        assert_eq!(big_events.first().and_then(|e| e.done), Some(0));
+        let finals = big_events
+            .iter()
+            .filter(|e| e.done == Some(bytes.len() as u64))
+            .count();
+        assert_eq!(
+            finals, 1,
+            "expected exactly one final event, got {big_events:?}"
+        );
+        for pair in big_events.windows(2) {
+            assert!(pair[0].done <= pair[1].done);
+        }
 
         let _ = fs::remove_dir_all(base_dir);
     }

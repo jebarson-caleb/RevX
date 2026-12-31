@@ -194,6 +194,47 @@ Docs:
 - Add VM test plan details.
 - Add user guide screenshots after desktop UI is wired.
 
+## Deferred from Progress & GUI Audit
+
+Tier 1 added observer-only `ProgressEvent` hooks in `nousb-core`, Tauri `Channel` streaming for download/arm/cleanup, and desktop UI progress + bug fixes. Everything below was intentionally deferred so working boot, disk, and script paths stay untouched until tested in dedicated slices.
+
+### Tier 2 — Platform script, VM, and CLI/TUI progress
+
+- [ ] **Windows `single-disk` (`crates/nousb-platform-windows/src/single.ps1`, `single.rs`):** replace buffered `.output()` with line-buffered structured stderr progress (keep `$ProgressPreference = 'SilentlyContinue'`), emitting BitLocker wait iteration (`$i/180` — up to 30 min silent today), `Get-PartitionSupportedSize`, `Resize-Partition`, `New-Partition`, and byte progress in `single.rs`'s 64 KiB raw write/re-read SHA-256 loop.
+- [ ] **Linux `single-disk` (`crates/nousb-platform-linux/src/single.py`, `single.rs`):** emit line-buffered progress to stderr instead of discarding stdout in `single.py:run()`, stream `wimlib-imagex split/verify`, and emit byte progress for `single.rs` `sha256_file` and the 10 GiB `sha256sum`.
+- [ ] **Linux `offline.sh` (`crates/nousb-platform-linux/src/offline.sh`):** replace raw `set -x` console trace with step banners, `e2fsck -C 0`, `resize2fs -p`, `dd status=progress`, and pre-hash notices before both 10 GiB `sha256sum` passes.
+- [ ] **Linux `vm_stage::prepare` (`crates/nousb-platform-linux/src/vm_stage.rs`):** emit byte progress in `verify_zero` (12 GiB), `initialize` (12 GiB), and `sha256_file`.
+- [ ] **Streaming `CommandRunner`:** add an optional streaming output hook so `wimlib-imagex split/verify` and WSL/script tools report live progress instead of buffering until exit.
+- [ ] **QEMU runtime & rehearsals:** add progress callbacks for `acquire_qemu_windows_runtime` (177 MiB + SHA-512), `run_windows_qemu_runtime_bootstrap`, `run_windows_qemu_one_shot_rehearsal` (up to 45 min/cycle), `uefi_full_ram`, `full_ram`, `secure_boot`, `current_os`, `netboot`, `uefi_smoke`, and `windows_qemu_netboot_plan` (95 MiB).
+- [ ] **CLI & TUI progress output:** render `ProgressEvent` to stderr (keeping `--json` stdout clean) in `nousb image download`, `image verify-profile`, `image verify`, `staging inspect/create`, `boot arm/cleanup`, `verify-signature`, and `tui.rs`; add optional progress hooks for `verify_profile_signature` sub-steps, `migrate_saved_reports`, and `export_diagnostic_bundle`.
+- [ ] **Deduplicate redundant multi-GB ISO hashing:** `tui.rs:351-367` hashes the 3.17 GiB Server ISO 4× (~12.7 GiB) on Windows; `tui.rs:276,299` hashes twice in staging flow; `one_shot.rs:1322,1357` hashes twice in `full-ram-installer` mode.
+
+### Backend & Tauri Hardening
+
+- [ ] **`vm_evidence()` JSON safety (`apps/desktop/src-tauri/src/main.rs`):** parse/validate each `report.json` (skip/mark unreadable entries) instead of splicing raw text, and sort by mtime before reading the newest 20.
+- [ ] **Concurrency lock on `host_boot_arm` / `host_boot_cleanup` / `host_boot_restart`:** serialize mutating Tauri commands with an in-process mutex (avoid TOCTOU around `needs_cleanup()`).
+- [ ] **`pick_iso` robustness:** switch from `blocking_pick_file()` inside `spawn_blocking` to non-blocking `pick_file` callback + oneshot, and handle uppercase `.ISO` files on case-sensitive Linux pickers.
+- [ ] **Async Tauri wrappers:** move synchronous `simulate`, `reports`, `recover`, `vm_evidence`, and `host_boot_status` onto `blocking(...)` so SQLite `busy_timeout` / disk I/O never stalls the command thread.
+- [ ] **Phase-gated cancel:** add cooperative `AtomicBool` cancellation ONLY for safe phases (HTTPS download, SHA-256 verification, signature checks, pre-commit copy), disabled during firmware/partition/offline writes.
+- [ ] **Surface `project_dir()` & compiled feature flags** (`safe-default` / `real-boot` / `single-disk` / `vm-blank-staging`) via a read-only Tauri command so contributors immediately know which `.nousb/` directory and build mode are active.
+- [ ] **Linux encryption reporting consistency:** align `nousb-platform-linux` safe inventory (`encryption: Unknown`) with `linux_host_boot_facts` (`staging volume / is encrypted`).
+- [ ] **AT-SPI / `WebKitWebProcess` `SIGABRT`:** investigate crash observed on Hyprland / WebKitGTK 4.1 when `NO_AT_BRIDGE` is unset (`libwebkit2gtk-4.1.so.0` via `libgio-2.0.so.0`); confirm whether a launcher guard or upstream fix is needed.
+- [ ] **Branding & copy standardization:** align `RevX` vs `NoUSB` across core/platform warnings and errors, and stop returning Linux GRUB phrasing on `windows-11` plans where misleading.
+- [ ] **Windows `esp_free_bytes` speed:** avoid spawning `powershell.exe` just for `DriveInfo.AvailableFreeSpace` where a direct Win32 call suffices.
+- [ ] **Core `load_host_boot_state` / `reports` edge cases:** deduplicate `plan_id` collisions in `reports()`, and avoid `tasklist` subprocess overhead in Windows 2 s `artifact_status` polling where possible.
+
+### Desktop & Preview Polish
+
+- [ ] **`apps/desktop/preview.html` parity & bugs:** add `Boot once` view (or mark legacy), stop resetting `"Copy validate"` / `"Copy export"` etc. to `"Copy"` after 900 ms, catch clipboard `NotAllowedError`, fix `/favicon.ico` 404, replace raw Markdown backticks, switch `aria-selected` to `aria-current="page"`, and stack `.command-row` / wrap tables at 390 px.
+- [ ] **`apps/desktop/index.html` favicon:** move/copy icon into `apps/desktop/public/` so Vite production builds don't 404 `/src-tauri/icons/icon.png`.
+- [ ] **`Boot once` layout redesign:** consider compact stepper + sticky action/confirmation bar (primary actions currently sit 1550–1924 px below the fold on long plans; hide or collapse `DOWNLOAD` panel when a transaction is pending).
+- [ ] **Responsive narrow-viewport tables & inputs (390 px):** add scroll affordances or stacked card layouts for `Catalog`, `Reports`, and `VM Evidence`, wrap long error URLs (`overflow-wrap: anywhere`), and make `sha256` input readable without clipping.
+- [ ] **Live catalog in `ProfilePicker`:** read `bridge.catalog()` instead of hardcoded `previewProfiles` in live mode; show structured route cards in `Delivery` instead of raw JSON; clarify `VM Evidence` empty state (future/target vs proven) and render structured chips with expandable fallback.
+- [ ] **`Diagnostics` & `ConfirmationField` polish:** add a real `Export diagnostics` button (and `nousb diagnostics export` command row), fix `--interrupt-after 2 simulate` flag order wording, and tighten `ConfirmationField` mismatch timing (`!expected.startsWith(value)` or blur) / `Enter` handling.
+- [ ] **Hyprland / Wayland native picker polish:** investigate why GTK file chooser spawns behind the floating main window on Hyprland.
+- [ ] **Split `apps/desktop/src/App.tsx` (~1,600 lines):** extract view components (`BootOnce`, `ImagePanel`, `Catalog`, `Reports`, etc.) and hooks (`useBridge`, `useDebounced`) into separate modules before Tier 2 adds more UI surface.
+- [ ] **Dev tooling:** verify `pnpm` availability under active `node@26.15.1` (mise) and always rebuild `apps/desktop/dist/` from the active branch before visual QA.
+
 ## Fresh Chat Start Prompt
 
 Paste this into a new chat:

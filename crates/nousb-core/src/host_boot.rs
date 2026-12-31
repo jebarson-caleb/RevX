@@ -19,8 +19,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     artifact_cache_path, artifact_manifest, find_profile, iso_has_file, now_stamp,
-    read_iso_text_file, sha256_file, write_journal_entry, FirmwareMode, NoUsbError,
-    SecureBootState,
+    progress::ProgressThrottle, read_iso_text_file, sha256_file_with_progress, write_journal_entry,
+    FirmwareMode, NoUsbError, ProgressEvent, ProgressSink, SecureBootState,
 };
 
 /// Directory under the ESP's `\EFI` that holds the temporary loader chain.
@@ -1694,24 +1694,48 @@ pub fn arm_host_one_shot(
     backend: &mut dyn HostBootBackend,
     confirmation: &str,
 ) -> Result<HostBootState, NoUsbError> {
-    arm_with_extractor(
+    arm_host_one_shot_with_progress(base_dir, plan, backend, confirmation, &mut |_| {})
+}
+
+/// Arms the one-shot boot while emitting read-only progress events.
+pub fn arm_host_one_shot_with_progress(
+    base_dir: &Path,
+    plan: &HostBootPlan,
+    backend: &mut dyn HostBootBackend,
+    confirmation: &str,
+    on_progress: ProgressSink<'_>,
+) -> Result<HostBootState, NoUsbError> {
+    arm_with_extractor_and_progress(
         base_dir,
         plan,
         backend,
         confirmation,
         &|iso_file, target| super::extract_iso_file(&plan.iso_path, iso_file, target),
+        on_progress,
     )
 }
 
 /// Extracts one ISO file to a new target; `Ok(false)` when the ISO does not contain it.
 type LoaderExtractor<'a> = &'a dyn Fn(&str, &Path) -> Result<bool, NoUsbError>;
 
+#[cfg(test)]
 fn arm_with_extractor(
     base_dir: &Path,
     plan: &HostBootPlan,
     backend: &mut dyn HostBootBackend,
     confirmation: &str,
     extract: LoaderExtractor<'_>,
+) -> Result<HostBootState, NoUsbError> {
+    arm_with_extractor_and_progress(base_dir, plan, backend, confirmation, extract, &mut |_| {})
+}
+
+fn arm_with_extractor_and_progress(
+    base_dir: &Path,
+    plan: &HostBootPlan,
+    backend: &mut dyn HostBootBackend,
+    confirmation: &str,
+    extract: LoaderExtractor<'_>,
+    on_progress: ProgressSink<'_>,
 ) -> Result<HostBootState, NoUsbError> {
     if confirmation != plan.confirmation_phrase {
         return Err(NoUsbError::UnsafeExecution(format!(
@@ -1820,14 +1844,18 @@ fn arm_with_extractor(
     save_state(base_dir, &mut state, "transaction started")?;
 
     let armed = if plan.target_kind == BootTargetKind::WindowsSetup {
-        arm_windows_setup(base_dir, plan, backend, &mut state)
+        arm_windows_setup(base_dir, plan, backend, &mut state, on_progress)
     } else {
-        run_arm_steps(base_dir, plan, backend, &mut state, extract)
+        run_arm_steps(base_dir, plan, backend, &mut state, extract, on_progress)
     };
     match armed {
         Ok(()) => Ok(state),
         Err(error) => {
-            let undo = undo_transaction(base_dir, backend, &mut state);
+            on_progress(ProgressEvent::phase(
+                "rolling_back",
+                "Arming failed — rolling back completed steps…",
+            ));
+            let undo = undo_transaction(base_dir, backend, &mut state, on_progress);
             state.phase = match undo {
                 Ok(()) => HostBootPhase::RolledBack,
                 Err(_) => HostBootPhase::Failed,
@@ -1851,13 +1879,31 @@ fn run_arm_steps(
     backend: &mut dyn HostBootBackend,
     state: &mut HostBootState,
     extract: LoaderExtractor<'_>,
+    on_progress: ProgressSink<'_>,
 ) -> Result<(), NoUsbError> {
+    let total_steps: u32 = if plan.ubuntu_partition.is_some() {
+        8
+    } else {
+        9
+    };
+    on_progress(ProgressEvent::step(
+        "backing_up",
+        "Backing up firmware boot state…",
+        1,
+        total_steps,
+    ));
     let backup_dir = host_boot_dir(base_dir).join(&plan.id).join("backup");
     fs::create_dir_all(&backup_dir)?;
     state.backup_files = backend.backup_boot_state(&backup_dir)?;
     state.boot_order_before = backend.boot_order()?;
     save_state(base_dir, state, "boot state backed up")?;
 
+    on_progress(ProgressEvent::step(
+        "checking_esp",
+        "Checking EFI System Partition…",
+        2,
+        total_steps,
+    ));
     let mount = backend.mount_esp()?;
     state.esp_mount = Some(mount.clone());
     save_state(base_dir, state, &format!("ESP at {}", mount.path.display()))?;
@@ -1922,7 +1968,7 @@ fn run_arm_steps(
     save_state(base_dir, state, "ESP pre-checks passed")?;
 
     // Hash the multi-GiB source only after the cheap ESP checks have passed.
-    let source_sha256 = source_digest(plan)?;
+    let source_sha256 = source_digest_with_progress(plan, Some((3, total_steps)), on_progress)?;
     save_state(
         base_dir,
         state,
@@ -1933,7 +1979,13 @@ fn run_arm_steps(
     )?;
 
     let mut config = plan.grub_config.clone();
-    if plan.ubuntu_partition.is_some() {
+    let esp_stage_step: u32 = if plan.ubuntu_partition.is_some() {
+        on_progress(ProgressEvent::step(
+            "staging",
+            "Preparing dedicated ISO partition…",
+            4,
+            total_steps,
+        ));
         save_state(
             base_dir,
             state,
@@ -1946,6 +1998,7 @@ fn run_arm_steps(
             state,
             &format!("Verified installer partition {guid}"),
         )?;
+        5
     } else {
         // Staging volume: NoUSB/<token>/<iso> plus the marker GRUB searches for.
         let staging_parent = plan.staging_volume_root.join(HOST_BOOT_STAGING_DIR);
@@ -1963,8 +2016,21 @@ fn run_arm_steps(
         let iso_copy = staging_dir.join(&plan.iso_filename);
         state.created_files.push(iso_copy.clone());
         save_state(base_dir, state, "copying ISO")?;
-        copy_create_new(&plan.iso_path, &iso_copy)?;
-        let copied = sha256_file(&iso_copy)?;
+        let copy_label = format!("Copying {}", plan.iso_filename);
+        copy_create_new_with_progress(
+            &plan.iso_path,
+            &iso_copy,
+            &copy_label,
+            Some((4, total_steps)),
+            on_progress,
+        )?;
+        let verify_copy_label = format!("Verifying copied {} (SHA-256)", plan.iso_filename);
+        let copied = sha256_file_with_progress(
+            &iso_copy,
+            &verify_copy_label,
+            Some((5, total_steps)),
+            on_progress,
+        )?;
         if copied != source_sha256 {
             return Err(NoUsbError::Verification(format!(
                 "ISO copy hash {copied} does not match the source's {source_sha256}"
@@ -1986,8 +2052,15 @@ fn run_arm_steps(
             state.created_files.push(marker);
         }
         save_state(base_dir, state, "ISO copied and verified")?;
-    }
+        6
+    };
 
+    on_progress(ProgressEvent::step(
+        "staging",
+        "Mounting ESP and staging boot loaders…",
+        esp_stage_step,
+        total_steps,
+    ));
     let mount = backend.mount_esp()?;
     state.esp_mount = Some(mount.clone());
     save_state(
@@ -2017,6 +2090,12 @@ fn run_arm_steps(
         let relative = format!("{loader_dir_rel}/{name}");
         let target = mount.path.join(relative_native(&relative));
         state.esp_files.push(relative.clone());
+        on_progress(ProgressEvent::step(
+            "staging",
+            format!("Writing {relative}"),
+            esp_stage_step,
+            total_steps,
+        ));
         save_state(base_dir, state, &format!("writing {relative}"))?;
         let written = extract(iso_file, &target)?;
         if !written {
@@ -2087,7 +2166,17 @@ fn run_arm_steps(
     }
     save_state(base_dir, state, "loader chain staged on ESP")?;
 
-    finish_arm(base_dir, plan, backend, state, &mount)?;
+    finish_arm(
+        base_dir,
+        plan,
+        backend,
+        state,
+        &mount,
+        esp_stage_step + 1,
+        esp_stage_step + 2,
+        total_steps,
+        on_progress,
+    )?;
 
     // The ESP stays mounted only as long as needed; files persist on disk.
     if mount.mounted_by_us {
@@ -2099,16 +2188,33 @@ fn run_arm_steps(
     }
     state.phase = HostBootPhase::Armed;
     save_state(base_dir, state, "armed: reboot to start the installer once")?;
+    on_progress(ProgressEvent::step(
+        "done",
+        "Armed: reboot to start the installer once",
+        total_steps,
+        total_steps,
+    ));
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish_arm(
     base_dir: &Path,
     plan: &HostBootPlan,
     backend: &mut dyn HostBootBackend,
     state: &mut HostBootState,
     mount: &EspMount,
+    entry_step: u32,
+    arm_step: u32,
+    total_steps: u32,
+    on_progress: ProgressSink<'_>,
 ) -> Result<(), NoUsbError> {
+    on_progress(ProgressEvent::step(
+        "arming",
+        "Creating firmware boot entry…",
+        entry_step,
+        total_steps,
+    ));
     if backend.pending_one_shot()?.is_some() {
         return Err(NoUsbError::UnsafeExecution(
             "a different one-shot boot became pending while staging".into(),
@@ -2118,6 +2224,12 @@ fn finish_arm(
     state.entry_id = Some(entry.clone());
     save_state(base_dir, state, &format!("firmware entry {entry} created"))?;
 
+    on_progress(ProgressEvent::step(
+        "arming",
+        format!("Setting one-shot boot selector to {entry}…"),
+        arm_step,
+        total_steps,
+    ));
     backend.arm_one_shot(&entry)?;
     state.armed = true;
     save_state(
@@ -2150,7 +2262,15 @@ fn arm_windows_setup(
     plan: &HostBootPlan,
     backend: &mut dyn HostBootBackend,
     state: &mut HostBootState,
+    on_progress: ProgressSink<'_>,
 ) -> Result<(), NoUsbError> {
+    let total_steps: u32 = 8;
+    on_progress(ProgressEvent::step(
+        "backing_up",
+        "Backing up firmware boot state…",
+        1,
+        total_steps,
+    ));
     let uuid = plan.staging_uuid.clone().ok_or_else(|| {
         NoUsbError::UnsafeExecution("Windows media staging has no volume UUID".into())
     })?;
@@ -2168,7 +2288,13 @@ fn arm_windows_setup(
     });
     save_state(base_dir, state, "preparing Windows Setup media")?;
 
-    let source_sha = source_digest(plan)?;
+    let source_sha = source_digest_with_progress(plan, Some((2, total_steps)), on_progress)?;
+    on_progress(ProgressEvent::step(
+        "staging",
+        "Mounting Windows ISO and validating image…",
+        3,
+        total_steps,
+    ));
     let optical = work_dir.join("iso");
     fs::create_dir(&optical)?;
     backend.mount_windows_media(&plan.iso_path, &optical)?;
@@ -2188,6 +2314,12 @@ fn arm_windows_setup(
     }
     let split_dir = if install_wim.is_file() && fs::metadata(&install_wim)?.len() > u32::MAX as u64
     {
+        on_progress(ProgressEvent::step(
+            "staging",
+            "Splitting install.wim for FAT32…",
+            4,
+            total_steps,
+        ));
         let dir = work_dir.join("split");
         fs::create_dir(&dir)?;
         backend.split_windows_image(&install_wim, &dir.join("install.swm"))?;
@@ -2241,9 +2373,77 @@ fn arm_windows_setup(
     for dir in &state.created_dirs {
         fs::create_dir(dir)?;
     }
-    for ((source, _), target) in files.iter().zip(&state.created_files) {
-        copy_create_new(source, target)?;
-        if sha256_file(source)? != sha256_file(target)? {
+    let total_files = files.len();
+    let mut sized_files = Vec::with_capacity(total_files);
+    let mut total_bytes = 0_u64;
+    for ((source, relative), target) in files.iter().zip(&state.created_files) {
+        let file_len = fs::metadata(source)?.len();
+        total_bytes = total_bytes.saturating_add(file_len);
+        sized_files.push((source, relative, target, file_len));
+    }
+    let mut completed_bytes = 0_u64;
+    let combined_total = total_bytes.saturating_mul(3);
+    let mut outer_throttle = ProgressThrottle::default_interval();
+    let mut emitted_any_step5 = false;
+    let mut emit_step5 = |phase: &str, label: &str, done: u64, force: bool| {
+        let reported = done.min(combined_total);
+        if outer_throttle.should_emit(reported, Some(combined_total), force) {
+            on_progress(ProgressEvent::bytes(
+                phase,
+                label,
+                reported,
+                combined_total,
+                Some(5),
+                Some(total_steps),
+            ));
+        }
+    };
+    for (index, (source, relative, target, file_len)) in sized_files.into_iter().enumerate() {
+        let file_name = relative.to_string_lossy();
+        let copy_label = format!(
+            "Copying Windows Setup file {}/{total_files}: {file_name}",
+            index + 1
+        );
+        let offset = completed_bytes;
+        copy_create_new_with_progress(
+            source,
+            target,
+            &copy_label,
+            Some((5, total_steps)),
+            &mut |event| {
+                if event.phase == "syncing" {
+                    return;
+                }
+                let done = offset.saturating_add(event.done.unwrap_or(0));
+                let first = !emitted_any_step5;
+                emitted_any_step5 = true;
+                emit_step5("copying", &copy_label, done, first);
+            },
+        )?;
+        completed_bytes = completed_bytes.saturating_add(file_len);
+        let src_label = format!(
+            "Verifying source Windows Setup file {}/{total_files}: {file_name}",
+            index + 1
+        );
+        let src_offset = completed_bytes;
+        let src_hash =
+            sha256_file_with_progress(source, &src_label, Some((5, total_steps)), &mut |event| {
+                let done = src_offset.saturating_add(event.done.unwrap_or(0));
+                emit_step5("verifying", &src_label, done, false);
+            })?;
+        completed_bytes = completed_bytes.saturating_add(file_len);
+        let dst_label = format!(
+            "Verifying copied Windows Setup file {}/{total_files}: {file_name}",
+            index + 1
+        );
+        let dst_offset = completed_bytes;
+        let dst_hash =
+            sha256_file_with_progress(target, &dst_label, Some((5, total_steps)), &mut |event| {
+                let done = dst_offset.saturating_add(event.done.unwrap_or(0));
+                emit_step5("verifying", &dst_label, done, false);
+            })?;
+        completed_bytes = completed_bytes.saturating_add(file_len);
+        if src_hash != dst_hash {
             return Err(NoUsbError::Verification(format!(
                 "Windows Setup copy did not verify: {}",
                 target.display()
@@ -2255,7 +2455,13 @@ fn arm_windows_setup(
     if let Some(media) = &mut state.windows_media {
         media.work_dir = None;
     }
-    if sha256_file(&plan.iso_path)? != source_sha {
+    if sha256_file_with_progress(
+        &plan.iso_path,
+        "Re-verifying source Windows ISO (SHA-256)",
+        Some((6, total_steps)),
+        on_progress,
+    )? != source_sha
+    {
         return Err(NoUsbError::Verification(
             "Windows ISO changed while staging".into(),
         ));
@@ -2265,9 +2471,25 @@ fn arm_windows_setup(
         path: stage.clone(),
         mounted_by_us: false,
     };
-    finish_arm(base_dir, plan, backend, state, &media)?;
+    finish_arm(
+        base_dir,
+        plan,
+        backend,
+        state,
+        &media,
+        7,
+        8,
+        total_steps,
+        on_progress,
+    )?;
     state.phase = HostBootPhase::Armed;
     save_state(base_dir, state, "armed: reboot to start Windows Setup once")?;
+    on_progress(ProgressEvent::step(
+        "done",
+        "Armed: reboot to start Windows Setup once",
+        total_steps,
+        total_steps,
+    ));
     Ok(())
 }
 
@@ -2381,6 +2603,16 @@ pub fn cleanup_host_one_shot(
     backend: &mut dyn HostBootBackend,
     confirmation: &str,
 ) -> Result<HostBootState, NoUsbError> {
+    cleanup_host_one_shot_with_progress(base_dir, backend, confirmation, &mut |_| {})
+}
+
+/// Removes everything the transaction created while emitting read-only progress events.
+pub fn cleanup_host_one_shot_with_progress(
+    base_dir: &Path,
+    backend: &mut dyn HostBootBackend,
+    confirmation: &str,
+    on_progress: ProgressSink<'_>,
+) -> Result<HostBootState, NoUsbError> {
     if confirmation != CLEANUP_CONFIRMATION_PHRASE {
         return Err(NoUsbError::UnsafeExecution(format!(
             "typed confirmation must be exactly \"{CLEANUP_CONFIRMATION_PHRASE}\""
@@ -2392,9 +2624,10 @@ pub fn cleanup_host_one_shot(
     if !state.needs_cleanup() {
         return Ok(state);
     }
-    undo_transaction(base_dir, backend, &mut state)?;
+    undo_transaction(base_dir, backend, &mut state, on_progress)?;
     state.phase = HostBootPhase::CleanedUp;
     save_state(base_dir, &mut state, "cleaned up")?;
+    on_progress(ProgressEvent::step("done", "Cleanup finished", 4, 4));
     Ok(state)
 }
 
@@ -2402,6 +2635,7 @@ fn undo_transaction(
     base_dir: &Path,
     backend: &mut dyn HostBootBackend,
     state: &mut HostBootState,
+    on_progress: ProgressSink<'_>,
 ) -> Result<(), NoUsbError> {
     let mut errors = Vec::new();
     if let Some(work_dir) = state
@@ -2409,6 +2643,12 @@ fn undo_transaction(
         .as_ref()
         .and_then(|media| media.work_dir.clone())
     {
+        on_progress(ProgressEvent::step(
+            "cleanup",
+            "Unmounting Windows ISO and removing temporary work directory…",
+            1,
+            4,
+        ));
         backend.unmount_windows_media(&work_dir.join("iso"))?;
         if work_dir.exists() {
             fs::remove_dir_all(work_dir)?;
@@ -2419,6 +2659,12 @@ fn undo_transaction(
         save_state(base_dir, state, "Windows ISO unmounted")?;
     }
     if let Some(entry) = state.entry_id.clone() {
+        on_progress(ProgressEvent::step(
+            "cleanup",
+            format!("Clearing one-shot selector and removing firmware entry {entry}…"),
+            2,
+            4,
+        ));
         match backend.pending_one_shot() {
             Ok(Some(pending)) if pending == entry => {
                 if let Err(error) = backend.clear_one_shot() {
@@ -2452,13 +2698,33 @@ fn undo_transaction(
         };
         match cleanup_mount {
             Ok(cleanup_mount) => {
+                let esp_total = (state.esp_files.len() + state.esp_dirs.len()) as u64;
+                let mut esp_done = 0_u64;
                 for relative in state.esp_files.iter().rev() {
+                    esp_done = esp_done.saturating_add(1);
+                    on_progress(ProgressEvent::bytes(
+                        "cleanup",
+                        format!("Removing ESP file {relative}"),
+                        esp_done,
+                        esp_total,
+                        Some(3),
+                        Some(4),
+                    ));
                     let path = cleanup_mount.path.join(relative_native(relative));
                     if let Err(error) = remove_file_if_present(&path) {
                         errors.push(format!("remove {}: {error}", path.display()));
                     }
                 }
                 for relative in state.esp_dirs.iter().rev() {
+                    esp_done = esp_done.saturating_add(1);
+                    on_progress(ProgressEvent::bytes(
+                        "cleanup",
+                        format!("Removing ESP directory {relative}"),
+                        esp_done,
+                        esp_total,
+                        Some(3),
+                        Some(4),
+                    ));
                     let path = cleanup_mount.path.join(relative_native(relative));
                     if let Err(error) = remove_dir_if_empty(&path) {
                         errors.push(format!("remove {}: {error}", path.display()));
@@ -2530,12 +2796,37 @@ fn undo_transaction(
             }
         }
     }
+    let staged_total = (state.created_files.len() + state.created_dirs.len()) as u64;
+    let mut staged_done = 0_u64;
+    let mut staged_throttle = ProgressThrottle::default_interval();
     for path in state.created_files.iter().rev() {
+        staged_done = staged_done.saturating_add(1);
+        if staged_throttle.should_emit(staged_done, Some(staged_total), staged_done == 1) {
+            on_progress(ProgressEvent::bytes(
+                "cleanup",
+                "Removing staged files…",
+                staged_done,
+                staged_total,
+                Some(4),
+                Some(4),
+            ));
+        }
         if let Err(error) = remove_file_if_present(path) {
             errors.push(format!("remove {}: {error}", path.display()));
         }
     }
     for path in state.created_dirs.iter().rev() {
+        staged_done = staged_done.saturating_add(1);
+        if staged_throttle.should_emit(staged_done, Some(staged_total), false) {
+            on_progress(ProgressEvent::bytes(
+                "cleanup",
+                "Removing staged directories…",
+                staged_done,
+                staged_total,
+                Some(4),
+                Some(4),
+            ));
+        }
         if let Err(error) = remove_dir_if_empty(path) {
             errors.push(format!("remove {}: {error}", path.display()));
         }
@@ -2551,7 +2842,17 @@ fn undo_transaction(
 
 /// Hashes the source ISO. With an expected digest (pinned or user-supplied) a mismatch fails;
 /// without one the digest only anchors the staged copy to this exact file.
+#[cfg(test)]
 fn source_digest(plan: &HostBootPlan) -> Result<String, NoUsbError> {
+    source_digest_with_progress(plan, None, &mut |_| {})
+}
+
+fn source_digest_with_progress(
+    plan: &HostBootPlan,
+    step: Option<(u32, u32)>,
+    on_progress: ProgressSink<'_>,
+) -> Result<String, NoUsbError> {
+    let label = format!("Verifying {} (SHA-256)", plan.iso_filename);
     if plan.iso_sha256.is_empty() {
         if plan.iso_verification != IsoVerification::Unverified {
             return Err(NoUsbError::Verification(
@@ -2566,13 +2867,27 @@ fn source_digest(plan: &HostBootPlan) -> Result<String, NoUsbError> {
                 plan.iso_size_bytes
             )));
         }
-        return sha256_file(&plan.iso_path);
+        return sha256_file_with_progress(&plan.iso_path, &label, step, on_progress);
     }
-    verify_file(&plan.iso_path, plan.iso_size_bytes, &plan.iso_sha256)?;
+    verify_file_with_progress(
+        &plan.iso_path,
+        plan.iso_size_bytes,
+        &plan.iso_sha256,
+        &label,
+        step,
+        on_progress,
+    )?;
     Ok(plan.iso_sha256.to_ascii_lowercase())
 }
 
-fn verify_file(path: &Path, size_bytes: u64, sha256: &str) -> Result<(), NoUsbError> {
+fn verify_file_with_progress(
+    path: &Path,
+    size_bytes: u64,
+    sha256: &str,
+    label: &str,
+    step: Option<(u32, u32)>,
+    on_progress: ProgressSink<'_>,
+) -> Result<(), NoUsbError> {
     let actual_size = fs::metadata(path)?.len();
     if actual_size != size_bytes {
         return Err(NoUsbError::Verification(format!(
@@ -2580,7 +2895,7 @@ fn verify_file(path: &Path, size_bytes: u64, sha256: &str) -> Result<(), NoUsbEr
             path.display()
         )));
     }
-    let actual = sha256_file(path)?;
+    let actual = sha256_file_with_progress(path, label, step, on_progress)?;
     if !actual.eq_ignore_ascii_case(sha256) {
         return Err(NoUsbError::Verification(format!(
             "{} has SHA-256 {actual}; expected {sha256}",
@@ -2618,13 +2933,81 @@ fn remove_dir_if_empty(path: &Path) -> std::io::Result<()> {
     }
 }
 
-fn copy_create_new(source: &Path, destination: &Path) -> Result<(), NoUsbError> {
+fn copy_create_new_with_progress(
+    source: &Path,
+    destination: &Path,
+    label: &str,
+    step: Option<(u32, u32)>,
+    on_progress: ProgressSink<'_>,
+) -> Result<(), NoUsbError> {
+    let total = fs::metadata(source)?.len();
     let mut input = fs::File::open(source)?;
     let mut output = OpenOptions::new()
         .create_new(true)
         .write(true)
         .open(destination)?;
-    std::io::copy(&mut input, &mut output)?;
+    let mut buffer = vec![0_u8; 1024 * 1024];
+    let mut done = 0_u64;
+    let mut emitted_final = false;
+    let mut throttle = ProgressThrottle::default_interval();
+    let (step_idx, total_steps) = step
+        .map(|(s, t)| (Some(s), Some(t)))
+        .unwrap_or((None, None));
+    if throttle.should_emit(0, Some(total), true) {
+        emitted_final = total == 0;
+        on_progress(ProgressEvent::bytes(
+            "copying",
+            label,
+            0,
+            total,
+            step_idx,
+            total_steps,
+        ));
+    }
+    loop {
+        let read = match input.read(&mut buffer) {
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if read == 0 {
+            break;
+        }
+        output.write_all(&buffer[..read])?;
+        done = done.saturating_add(read as u64);
+        let reported = done.min(total);
+        if throttle.should_emit(reported, Some(total), false) {
+            if reported >= total {
+                emitted_final = true;
+            }
+            on_progress(ProgressEvent::bytes(
+                "copying",
+                label,
+                reported,
+                total,
+                step_idx,
+                total_steps,
+            ));
+        }
+    }
+    if !emitted_final {
+        on_progress(ProgressEvent::bytes(
+            "copying",
+            label,
+            total,
+            total,
+            step_idx,
+            total_steps,
+        ));
+    }
+    on_progress(ProgressEvent::bytes(
+        "syncing",
+        format!("Flushing {label} to disk…"),
+        total,
+        total,
+        step_idx,
+        total_steps,
+    ));
     output.sync_all()?;
     Ok(())
 }
@@ -2853,6 +3236,7 @@ impl HostBootBackend for FakeHostBootBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sha256_file;
 
     const UBUNTU_CFG: &str = "set timeout=30\nloadfont unicode\nmenuentry \"Try or Install Ubuntu\" {\n\tset gfxpayload=keep\n\tlinux\t/casper/vmlinuz  --- quiet splash\n\tinitrd\t/casper/initrd\n}\nmenuentry \"Ubuntu (safe graphics)\" {\n\tlinux /casper/vmlinuz nomodeset ---\n\tinitrd /casper/initrd\n}\n";
     const FEDORA_CFG: &str = "set default=\"1\"\nsearch --no-floppy --set=root -l 'Fedora-WS-Live-44-1-7'\nmenuentry 'Start Fedora-Workstation-Live 44' --class fedora {\n\tlinux ($root)/images/pxeboot/vmlinuz root=live:CDLABEL=Fedora-WS-Live-44-1-7 rd.live.image quiet rhgb\n\tinitrd ($root)/images/pxeboot/initrd.img\n}\nmenuentry 'Test this media & start' {\n\tlinux /images/pxeboot/vmlinuz root=live:CDLABEL=Fedora-WS-Live-44-1-7 rd.live.image rd.live.check quiet\n\tinitrd /images/pxeboot/initrd.img\n}\n";
@@ -4099,6 +4483,304 @@ mod tests {
         assert!(!backend3.mounted);
         assert_eq!(load_host_boot_state(&dir).unwrap().unwrap().esp_mount, None);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn arm_and_cleanup_emit_ordered_byte_and_step_progress() {
+        let dir = scratch("progress-events");
+        let esp = dir.join("esp");
+        fs::create_dir_all(esp.join("EFI")).unwrap();
+        let iso = dir.join("live.iso");
+        write_live_iso(&iso, UBUNTU_CFG);
+        let iso_len = fs::metadata(&iso).unwrap().len();
+        let sha = sha256_file(&iso).unwrap();
+        let plan = plan_host_boot(
+            &dir,
+            CUSTOM_PROFILE_ID,
+            Some(&iso),
+            Some(&sha),
+            &facts(&dir),
+            "fake-host-boot",
+            true,
+        )
+        .unwrap();
+        let mut backend = FakeHostBootBackend::new(facts(&dir), esp.clone());
+        let mut arm_events = Vec::new();
+        let state = arm_host_one_shot_with_progress(
+            &dir,
+            &plan,
+            &mut backend,
+            &plan.confirmation_phrase,
+            &mut |event| arm_events.push(event),
+        )
+        .unwrap();
+        assert_eq!(state.phase, HostBootPhase::Armed);
+        // Assert phase progression, valid step bounds, monotonic bytes, syncing before final copy,
+        // and no duplicate final (total, total) events per phase/step.
+        let mut last_step = 0_u32;
+        for event in &arm_events {
+            if let (Some(step), Some(total_steps)) = (event.step, event.total_steps) {
+                assert!(
+                    step >= 1 && step <= total_steps,
+                    "bad step bounds: {event:?}"
+                );
+                assert!(step >= last_step, "step regressed: {event:?}");
+                last_step = step;
+            }
+            if let (Some(done), Some(total)) = (event.done, event.total) {
+                assert!(done <= total, "done exceeded total: {event:?}");
+            }
+        }
+        let phase_idx = |phase: &str| {
+            arm_events
+                .iter()
+                .position(|e| e.phase == phase)
+                .unwrap_or_else(|| panic!("missing phase {phase} in {arm_events:?}"))
+        };
+        assert!(phase_idx("backing_up") < phase_idx("checking_esp"));
+        assert!(phase_idx("checking_esp") < phase_idx("verifying"));
+        assert!(phase_idx("verifying") < phase_idx("copying"));
+        assert!(phase_idx("copying") < phase_idx("syncing"));
+        assert!(phase_idx("syncing") < phase_idx("staging"));
+        assert!(phase_idx("staging") < phase_idx("arming"));
+        assert!(phase_idx("arming") < phase_idx("done"));
+        let copy_finals = arm_events
+            .iter()
+            .filter(|e| e.phase == "copying" && e.done == Some(iso_len) && e.total == Some(iso_len))
+            .count();
+        assert_eq!(
+            copy_finals, 1,
+            "copy emitted duplicate final: {arm_events:?}"
+        );
+        assert_eq!(arm_events.last().map(|e| e.phase.as_str()), Some("done"));
+
+        let mut cleanup_events = Vec::new();
+        let cleaned = cleanup_host_one_shot_with_progress(
+            &dir,
+            &mut backend,
+            CLEANUP_CONFIRMATION_PHRASE,
+            &mut |event| cleanup_events.push(event),
+        )
+        .unwrap();
+        assert_eq!(cleaned.phase, HostBootPhase::CleanedUp);
+        assert!(cleanup_events.iter().any(|e| e.phase == "cleanup"));
+        assert_eq!(
+            cleanup_events.last().map(|e| e.phase.as_str()),
+            Some("done")
+        );
+
+        // No-op cleanup emits zero events.
+        let mut noop_events = Vec::new();
+        cleanup_host_one_shot_with_progress(
+            &dir,
+            &mut backend,
+            CLEANUP_CONFIRMATION_PHRASE,
+            &mut |event| noop_events.push(event),
+        )
+        .unwrap();
+        assert!(
+            noop_events.is_empty(),
+            "expected no events, got {noop_events:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copy_create_new_with_progress_handles_empty_and_refuses_overwrite() {
+        let dir = scratch("copy-progress-edge");
+        let empty = dir.join("empty.bin");
+        let dst = dir.join("dst.bin");
+        fs::write(&empty, []).unwrap();
+        let mut events = Vec::new();
+        copy_create_new_with_progress(&empty, &dst, "Empty", Some((1, 2)), &mut |e| {
+            events.push(e);
+        })
+        .unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"");
+        let copy_finals = events
+            .iter()
+            .filter(|e| e.phase == "copying" && e.done == Some(0) && e.total == Some(0))
+            .count();
+        assert_eq!(
+            copy_finals, 1,
+            "zero-byte copy emitted duplicate: {events:?}"
+        );
+        assert!(events.iter().any(|e| e.phase == "syncing"));
+        assert!(copy_create_new_with_progress(&empty, &dst, "Again", None, &mut |_| {}).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn arm_failure_emits_rolling_back_before_cleanup_events() {
+        let dir = scratch("arm-rollback-progress");
+        let esp = dir.join("esp");
+        fs::create_dir_all(esp.join("EFI")).unwrap();
+        let iso = dir.join("live.iso");
+        write_live_iso(&iso, UBUNTU_CFG);
+        let sha = sha256_file(&iso).unwrap();
+        let plan = plan_host_boot(
+            &dir,
+            CUSTOM_PROFILE_ID,
+            Some(&iso),
+            Some(&sha),
+            &facts(&dir),
+            "fake-host-boot",
+            true,
+        )
+        .unwrap();
+        let mut backend = FakeHostBootBackend::new(facts(&dir), esp);
+        backend.fail_on = Some("arm".into());
+        let mut events = Vec::new();
+        assert!(arm_host_one_shot_with_progress(
+            &dir,
+            &plan,
+            &mut backend,
+            &plan.confirmation_phrase,
+            &mut |e| events.push(e),
+        )
+        .is_err());
+        let rb = events
+            .iter()
+            .position(|e| e.phase == "rolling_back")
+            .unwrap();
+        let cl = events.iter().position(|e| e.phase == "cleanup").unwrap();
+        assert!(rb < cl, "rolling_back should precede cleanup: {events:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    struct FakeWindowsBackend {
+        inner: FakeHostBootBackend,
+        file_count: usize,
+    }
+
+    impl HostBootBackend for FakeWindowsBackend {
+        fn name(&self) -> &'static str {
+            "linux-efibootmgr-bootnext"
+        }
+        fn facts(&mut self, root: &Path) -> Result<HostBootFacts, NoUsbError> {
+            self.inner.facts(root)
+        }
+        fn backup_boot_state(&mut self, dir: &Path) -> Result<Vec<PathBuf>, NoUsbError> {
+            self.inner.backup_boot_state(dir)
+        }
+        fn boot_order(&mut self) -> Result<Vec<String>, NoUsbError> {
+            self.inner.boot_order()
+        }
+        fn pending_one_shot(&mut self) -> Result<Option<String>, NoUsbError> {
+            self.inner.pending_one_shot()
+        }
+        fn mount_esp(&mut self) -> Result<EspMount, NoUsbError> {
+            self.inner.mount_esp()
+        }
+        fn unmount_esp(&mut self, mount: &EspMount) -> Result<(), NoUsbError> {
+            self.inner.unmount_esp(mount)
+        }
+        fn esp_free_bytes(&mut self, mount: &EspMount) -> Result<Option<u64>, NoUsbError> {
+            self.inner.esp_free_bytes(mount)
+        }
+        fn create_entry(
+            &mut self,
+            label: &str,
+            loader: &str,
+            mount: &EspMount,
+        ) -> Result<String, NoUsbError> {
+            self.inner.create_entry(label, loader, mount)
+        }
+        fn arm_one_shot(&mut self, entry: &str) -> Result<(), NoUsbError> {
+            self.inner.arm_one_shot(entry)
+        }
+        fn clear_one_shot(&mut self) -> Result<(), NoUsbError> {
+            self.inner.clear_one_shot()
+        }
+        fn delete_entry(&mut self, entry: &str) -> Result<(), NoUsbError> {
+            self.inner.delete_entry(entry)
+        }
+        fn mount_windows_media(&mut self, _iso: &Path, mount: &Path) -> Result<(), NoUsbError> {
+            for rel in WINDOWS_MEDIA_REQUIRED {
+                let p = mount.join(relative_native(rel));
+                if let Some(parent) = p.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(p, b"win-req")?;
+            }
+            fs::create_dir_all(mount.join("sources"))?;
+            fs::write(mount.join("sources/install.esd"), b"esd-bytes")?;
+            for i in 0..self.file_count {
+                fs::write(mount.join(format!("sources/f{i:03}.dat")), b"data")?;
+            }
+            Ok(())
+        }
+        fn unmount_windows_media(&mut self, _mount: &Path) -> Result<(), NoUsbError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn arm_windows_setup_throttles_combined_byte_progress() {
+        let dir = scratch("win-setup-progress");
+        let stage = dir.join("stage");
+        fs::create_dir_all(&stage).unwrap();
+        let iso = dir.join("win11.iso");
+        let mut image = vec![0_u8; 2048 * 24];
+        for (sector, kind, id) in [
+            (16, 1_u8, b"CD001"),
+            (17, 255, b"CD001"),
+            (18, 0, b"BEA01"),
+            (19, 0, b"NSR03"),
+            (20, 0, b"TEA01"),
+        ] {
+            image[sector * 2048] = kind;
+            image[sector * 2048 + 1..sector * 2048 + 6].copy_from_slice(id);
+        }
+        image[16 * 2048 + 40..16 * 2048 + 51].copy_from_slice(b"CCCOMA_X64F");
+        fs::write(&iso, &image).unwrap();
+        let sha = sha256_file(&iso).unwrap();
+        let mut win_facts = facts(&dir);
+        win_facts.staging_volume_root = stage.clone();
+        win_facts.staging_filesystem = Some("vfat".into());
+        win_facts.staging_uuid = Some("ABCD-1234".into());
+        win_facts.staging_free_bytes = Some(16 * 1024 * 1024 * 1024);
+        win_facts.staging_volume_encrypted = Some(false);
+        win_facts.separate_staging_disk = true;
+        win_facts.missing_windows_setup_tools = Vec::new();
+        let plan = windows_setup_plan(
+            Some(iso.as_path()),
+            sha,
+            &win_facts,
+            "linux-efibootmgr-bootnext",
+            true,
+            WindowsStage::Existing,
+        );
+        assert!(plan.ready(), "{:?}", plan.blockers);
+        let mut backend = FakeWindowsBackend {
+            inner: FakeHostBootBackend::new(win_facts, stage.clone()),
+            file_count: 60,
+        };
+        let mut events = Vec::new();
+        let state = arm_host_one_shot_with_progress(
+            &dir,
+            &plan,
+            &mut backend,
+            &plan.confirmation_phrase,
+            &mut |e| events.push(e),
+        )
+        .unwrap();
+        assert_eq!(state.phase, HostBootPhase::Armed);
+        let step5: Vec<_> = events.iter().filter(|e| e.step == Some(5)).collect();
+        // 60+ files × 6 forced events would emit >360 events without outer throttling.
+        assert!(
+            step5.len() < 40,
+            "expected outer throttle on step 5, got {} events",
+            step5.len()
+        );
+        let last5 = step5.last().unwrap();
+        assert_eq!(last5.done, last5.total);
+        for pair in step5.windows(2) {
+            assert!(pair[0].done <= pair[1].done, "regressed: {pair:?}");
+        }
+        assert_eq!(events.last().map(|e| e.phase.as_str()), Some("done"));
         let _ = fs::remove_dir_all(&dir);
     }
 }
