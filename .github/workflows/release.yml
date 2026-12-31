@@ -2,8 +2,7 @@ name: release
 
 on:
   push:
-    tags:
-      - "v*"
+    branches: [publish/v0.1.4]
 
 permissions:
   contents: write
@@ -24,6 +23,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: 64625f188d0d8e68c822cac39f39012226a02a6e
       - uses: dtolnay/rust-toolchain@stable
       - if: runner.os == 'Windows'
         run: rustup component add llvm-tools-preview
@@ -42,7 +43,7 @@ jobs:
       - run: cargo test --locked -p nousb --features ${{ matrix.boot-feature }}
       - name: Build and package safe and boot-enabled editions
         shell: bash
-        run: bash scripts/package-release.sh "${{ matrix.target }}" "$GITHUB_REF_NAME"
+        run: bash scripts/package-release.sh "${{ matrix.target }}" "v0.1.4"
       - uses: actions/attest-build-provenance@v2
         with:
           subject-path: dist/*
@@ -57,6 +58,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: 64625f188d0d8e68c822cac39f39012226a02a6e
           fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
@@ -65,15 +67,15 @@ jobs:
           path: dist
       - name: Checksums
         run: cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
-      - name: Draft release
+      - name: Publish v0.1.4
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          if gh release view "v0.1.4" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             exit 0
           fi
-          gh release create "$GITHUB_REF_NAME" dist/* \
-            --verify-tag \
-            --draft \
-            --title "NoUSB OS Switcher $GITHUB_REF_NAME" \
-            --notes-from-tag
+          gh release create "v0.1.4" dist/* \
+            --target 64625f188d0d8e68c822cac39f39012226a02a6e \
+            --prerelease \
+            --title "NoUSB OS Switcher v0.1.4" \
+            --notes "Desktop installer staging and restart with one typed confirmation. OS installation still requires user choices. Experimental partition resizing is excluded from these archives. See CHANGELOG.md and docs/PHYSICAL_TESTING.md."
